@@ -1,0 +1,4 @@
+task,n_texts,mean_tokens,within_rep4,cross_doc4,ttr,gzip_ratio
+eurlex,100,106.4,0.1211,0.7358,0.5317,0.1773
+pubmed,100,116.9,0.2124,0.1494,0.4969,0.3282
+wikitext,100,118.3,0.2957,0.267,0.4352,0.2932

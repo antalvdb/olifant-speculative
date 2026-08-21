@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "olifant-speculative"
+version = "0.1.0"
+description = "Speculative decoding benchmark: Olifant vs n-gram, neural, and plain Ollama"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27",
+    "transformers>=4.40",
+    "torch>=2.2",
+    "datasets>=2.19",
+    "rouge-score>=0.1.2",
+    "numpy>=1.26",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-mock>=3.14"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+markers = ["integration: requires live Ollama (deselect with -m 'not integration')"]

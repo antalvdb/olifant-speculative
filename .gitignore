@@ -1,0 +1,85 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.DS_Store
+
+# Large artifacts: trained instance bases live on the Hugging Face Hub
+*.ibase
+*.ibase.wgt
+
+# Local corpora, logs, and working files
+/data/
+models/*/*.txt
+models/kenlm/
+models/mistral.vocab
+/docs/
+/notebooks/
+/paper/
+/from
+/output_filename
+*.log
+*.pid
+*.pid.done
+powermetrics_log.txt
+speculative_decoding.py
+speculative_decoding.py~
+speculative_decoding.gif
+
+# Unrelated sibling projects living in this working directory
+/olifant/
+/olifant-attention/
+/olifant_attention.egg-info/
+
+# Results not part of the INLG release
+results/*
+!results/results_nodist.csv
+!results/results_kv.csv
+!results/energy_full.csv
+!results/energy_kv.csv
+!results/results_nodist.references.json
+!results/redundancy_stats.csv
+
+# Follow-up work in progress, not part of the INLG release
+src/olifant_speculative/draft_models/session_ngram.py
+src/olifant_speculative/draft_models/session_ibl.py
+benchmarks/pilot_dist_hybrid.py
+benchmarks/pilot_dist_mismatch.py
+benchmarks/pilot_session_ibl.py
+benchmarks/sweep_hybrid_beta.py
+benchmarks/run_learning_curve.py
+benchmarks/run_speedup_curve.py
+benchmarks/run_repetition_check.py
+benchmarks/eval_corpus.py
+benchmarks/measure_pass_width.py
+benchmarks/ablation.py
+benchmarks/run_ablation.py
+benchmarks/ood_eval.py
+tests/test_session_ngram.py
+tests/test_session_ibl.py
+scripts/make_figures_eacl.py
+
+# Side experiments not covered by the paper
+benchmarks/run_benchmark_mlx.py
+benchmarks/smoke_mlx_verifier.py
+benchmarks/adapters/kenlm_adapter.py
+benchmarks/adapters/mistral_mlx_adapter.py
+src/olifant_speculative/decoder_mlx.py
+src/olifant_speculative/verifier_mlx_kv.py
+src/olifant_speculative/draft_models/neural_mlx.py
+scripts/download_dutch_wiki.py
+tests/benchmarks/test_kenlm_adapter.py
+tests/benchmarks/test_mistral_adapter.py
+
+# Tests belonging to the olifant-attention project
+tests/test_attention.py
+tests/test_gating.py
+tests/test_local_knn.py
+tests/test_ngram_memory.py
+tests/test_embedding_memory.py
+tests/test_summarizer.py
+tests/integration/
+
+# local working state
+/.claude/
+models/

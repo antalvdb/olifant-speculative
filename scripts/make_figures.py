@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""
+Generate pgfplots figures for the paper from benchmark result CSVs.
+
+Reads:
+    results/results_nodist.csv   — uncached throughput sweep (100 prompts/task)
+    results/energy_full.csv      — uncached energy grid (30 prompts; also the
+                                   only uncached source for the neural strategy)
+    results/results_kv.csv       — cached (KV) throughput sweep
+    results/energy_kv.csv        — cached energy grid (optional; from
+                                   energy_from_sweep.py)
+
+Writes (into docs/latex/figures/):
+    fig_speedup_k.tex      — flagship: speedup vs k, two panels (no-KV | KV), legal task
+    fig_energy_ladder.tex  — tokens-per-Joule ladder, both regimes
+    fig_domain_heatmap.tex — acceptance heatmap, 4 olifant models x 3 tasks (k=3)
+
+Colors (validated CVD-safe, >=3:1 on white):
+    olifant-eurlex #2a78d6 (blue)   olifant-fineweb #008300 (green)
+    ngram          #4a3aa7 (violet) neural          #e34948 (red)
+    plain          #666666 (gray)
+
+Re-run after new benchmark data lands; figures regenerate deterministically.
+"""
+from __future__ import annotations
+
+import csv
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).parent.parent
+FIGDIR = ROOT / "docs" / "latex" / "figures"
+
+COLORS = {
+    "olifant-eurlex": "olifantblue",
+    "olifant-fineweb": "olifantgreen",
+    "ngram": "olifantviolet",
+    "neural": "olifantred",
+    "plain": "olifantgray",
+}
+MARKS = {
+    "olifant-eurlex": "*",
+    "olifant-fineweb": "square*",
+    "ngram": "triangle*",
+    "neural": "diamond*",
+}
+LABELS = {
+    "olifant-eurlex": "olifant-eurlex",
+    "olifant-fineweb": "olifant-fineweb",
+    "ngram": "4-gram",
+    "neural": "neural",
+    "plain": "plain",
+}
+
+COLOR_DEFS = r"""% Validated categorical palette (CVD-safe, >=3:1 on white)
+\definecolor{olifantblue}{HTML}{2A78D6}
+\definecolor{olifantgreen}{HTML}{008300}
+\definecolor{olifantviolet}{HTML}{4A3AA7}
+\definecolor{olifantred}{HTML}{E34948}
+\definecolor{olifantgray}{HTML}{666666}
+"""
+
+# k=12/16/24 points for olifant-eurlex/legal, uncached: preliminary +D sweep,
+# speedups recomputed against the nodist plain baseline (2.29 tps) — see tab:largek.
+LARGEK_EXTRA = [(12, 2.22), (16, 2.24), (24, 2.19)]
+
+
+def block_means(path: Path, value_field: str) -> dict[tuple[str, str, str], float]:
+    """(strategy, task, k) -> mean(value_field), from a per-prompt CSV."""
+    acc: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    if not path.exists():
+        return {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            acc[(row["strategy"], row["task"], row["k"])].append(float(row[value_field]))
+    return {k: sum(v) / len(v) for k, v in acc.items()}
+
+
+def energy_rows(path: Path) -> dict[tuple[str, str, str], dict]:
+    """(strategy, task, k) -> row, from a per-block energy CSV."""
+    if not path.exists():
+        return {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        return {(r["strategy"], r["task"], r["k"]): r for r in csv.DictReader(fh)}
+
+
+def speedup_series(tps, task, strategy, ks=("3", "5", "8")):
+    plain = [tps.get(("plain", task, k)) for k in ks]
+    plain = [p for p in plain if p]
+    if not plain:
+        return []
+    base = sum(plain) / len(plain)
+    out = []
+    for k in ks:
+        v = tps.get((strategy, task, k))
+        if v:
+            out.append((int(k), v / base))
+    return out
+
+
+def fmt_coords(pairs):
+    return " ".join(f"({k},{s:.3f})" for k, s in pairs)
+
+
+def make_speedup_figure(nodist, kv, energy_uncached):
+    task = "legal"
+    # Both panels: all four strategies from the full 100-prompt sweeps.
+    left = {}
+    for s in ("olifant-eurlex", "olifant-fineweb", "ngram", "neural"):
+        left[s] = speedup_series(nodist, task, s)
+    left["olifant-eurlex"] += LARGEK_EXTRA
+
+    right = {s: speedup_series(kv, task, s)
+             for s in ("olifant-eurlex", "olifant-fineweb", "ngram", "neural")}
+
+    def panel(series, title, xticks, show_ylabel):
+        lines = []
+        for s in ("olifant-eurlex", "olifant-fineweb", "ngram", "neural"):
+            pts = series.get(s) or []
+            if not pts:
+                lines.append(f"% {s}: no data yet")
+                continue
+            lines.append(
+                f"\\addplot+[thick, color={COLORS[s]}, mark={MARKS[s]}, "
+                f"mark size=1.8pt, mark options={{fill={COLORS[s]}}}] "
+                f"coordinates {{ {fmt_coords(pts)} }};"
+            )
+            lines.append(f"\\label{{plt:{title}:{s}}}")
+        return "\n".join(lines)
+
+    missing_right = [s for s in ("olifant-eurlex", "olifant-fineweb", "ngram", "neural")
+                     if not right.get(s)]
+    note = f"% NOTE: cached panel missing series: {missing_right}\n" if missing_right else ""
+
+    tex = f"""{note}% Auto-generated by scripts/make_figures.py — do not edit by hand.
+{COLOR_DEFS}
+\\begin{{figure*}}[t]
+\\centering
+\\begin{{tikzpicture}}
+\\begin{{groupplot}}[
+    group style={{group size=2 by 1, horizontal sep=1.1cm}},
+    width=0.52\\textwidth, height=4.5cm,
+    ymin=0.15, ymax=2.6,
+    ytick={{0.5,1.0,1.5,2.0,2.5}},
+    xtick=data,
+    ylabel style={{yshift=-2pt}},
+    tick label style={{font=\\small}},
+    label style={{font=\\small}},
+    title style={{font=\\small\\bfseries}},
+    grid=major, grid style={{gray!20, very thin}},
+    axis line style={{gray!60}},
+    every axis plot/.append style={{line width=1pt}},
+]
+\\nextgroupplot[title={{No KV cache}}, xlabel={{draft length $k$}},
+    ylabel={{speedup over plain}}, xmode=log, log ticks with fixed point,
+    xtick={{3,5,8,12,16,24}}]
+\\addplot[dashed, gray!80, domain=2.5:27, samples=2] {{1.0}};
+{panel(left, 'l', '3,5,8,12,16,24', True)}
+\\nextgroupplot[title={{KV cache}}, xlabel={{draft length $k$}},
+    xtick={{3,5,8}}, xmin=2.5, xmax=8.5]
+\\addplot[dashed, gray!80, domain=2.5:8.5, samples=2] {{1.0}};
+{panel(right, 'r', '3,5,8', False)}
+\\end{{groupplot}}
+% Legend (shared, below)
+\\node[below=0.72cm of current bounding box.south, font=\\small] {{
+  \\tikz\\fill[olifantblue] (0,0) circle (2pt);~olifant-eurlex \\quad
+  \\tikz\\fill[olifantgreen] (-2pt,-2pt) rectangle (2pt,2pt);~olifant-fineweb \\quad
+  \\tikz\\fill[olifantviolet] (0,2.4pt) -- (-2.4pt,-1.6pt) -- (2.4pt,-1.6pt) -- cycle;~4-gram \\quad
+  \\tikz\\fill[olifantred] (0,2.6pt) -- (2.6pt,0) -- (0,-2.6pt) -- (-2.6pt,0) -- cycle;~neural
+}};
+\\end{{tikzpicture}}
+\\caption{{Speedup over plain decoding vs.\\ draft length $k$ on legal text, under
+the two verifier regimes (shared $y$-axis). Without a KV cache (left), draft
+tokens are nearly free and speedup grows with $k$; with a KV cache (right),
+each draft position has real verification cost and every curve slopes downward:
+profit requires high acceptance (domain-matched olifant-eurlex), and the
+expensive neural draft falls far below break-even (dashed line).
+$k \\geq 12$ uncached points are from a preliminary \\texttt{{+D}} sweep, speedups
+computed against the same plain baseline.}}
+\\label{{fig:speedupk}}
+\\end{{figure*}}
+"""
+    return tex
+
+
+def make_ladder_figure(energy_uncached, energy_cached):
+    """Tokens-per-Joule ladder, legal task, best k per strategy, both regimes."""
+    def tokj(rows, strategy, task="legal"):
+        best = None
+        for k in ("3", "5", "8"):
+            r = rows.get((strategy, task, k))
+            if r:
+                v = float(r["tokens_per_second"]) / float(r["mean_power_w"])
+                if best is None or v > best[0]:
+                    best = (v, k)
+        return best
+
+    bars = []  # (label, value, color, k)
+    for regime, rows in (("no KV", energy_uncached), ("KV", energy_cached)):
+        if not rows:
+            bars.append((f"[{regime} energy grid pending]", None, "olifantgray", ""))
+            continue
+        for s in ("plain", "ngram", "neural", "olifant-fineweb", "olifant-eurlex"):
+            b = tokj(rows, s)
+            if b:
+                label = f"{LABELS[s]} ({regime})"
+                bars.append((label, b[0], COLORS[s], b[1]))
+
+    bars = [b for b in bars if b[1] is not None]
+    bars.sort(key=lambda b: b[1])
+    coords = "\n".join(
+        f"    ({v:.4f}, {{{lab}}})" for lab, v, _, _ in bars
+    )
+    colors = ",".join(c for _, _, c, _ in bars)
+    ylabels = ",".join(f"{{{lab}}}" for lab, *_ in bars)
+
+    plots = "\n".join(
+        f"\\addplot+[xbar, bar shift=0pt, bar width=7pt, draw=none, fill={c}] "
+        f"coordinates {{ ({v:.4f},{i}) }};"
+        for i, (lab, v, c, k) in enumerate(bars)
+    )
+    labels = "\n".join(
+        f"\\node[right, font=\\scriptsize, text=black!70] at (axis cs:{v:.4f},{i}) "
+        f"{{~{v:.3f}}};"
+        for i, (lab, v, c, k) in enumerate(bars)
+    )
+    yticklabels = ",".join(f"{{{lab} ($k$={k})}}" if k and lab != 'plain' and 'plain' not in lab
+                           else f"{{{lab}}}" for lab, v, c, k in bars)
+
+    tex = f"""% Auto-generated by scripts/make_figures.py — do not edit by hand.
+{COLOR_DEFS}
+\\begin{{figure}}[t]
+\\centering
+\\begin{{tikzpicture}}
+\\begin{{axis}}[
+    width=0.71\\columnwidth, height={max(3.0, 0.52*len(bars)+1.1):.1f}cm,
+    xbar, xmin=0, enlarge x limits={{upper, value=0.22}},
+    ymin=-0.7, ymax={len(bars)-0.3},
+    clip=false,
+    xticklabel style={{/pgf/number format/fixed, /pgf/number format/precision=2}},
+    ytick={{{",".join(str(i) for i in range(len(bars)))}}},
+    yticklabels={{{yticklabels}}},
+    tick label style={{font=\\scriptsize}},
+    xlabel={{tokens per Joule (legal text, best $k$)}},
+    label style={{font=\\small}},
+    axis line style={{gray!60}},
+    grid=major, grid style={{gray!20, very thin}},
+    y dir=normal,
+]
+{plots}
+{labels}
+\\end{{axis}}
+\\end{{tikzpicture}}
+\\caption{{Energy efficiency ladder on legal text (tokens generated per Joule,
+best $k$ per strategy). KV caching is the largest single lever; domain-matched
+memory-based drafting adds to it, while the neural draft costs energy in the
+cached regime.}}
+\\label{{fig:ladder}}
+\\end{{figure}}
+"""
+    return tex
+
+
+def make_heatmap_figure(nodist):
+    models = ["olifant-fineweb", "olifant-wikitext", "olifant-pubmed", "olifant-eurlex"]
+    tasks = ["general_text", "medical", "legal"]
+    acc = block_means(ROOT / "results" / "results_nodist.csv", "acceptance_rate")
+    cells = []
+    for yi, m in enumerate(models):
+        for xi, t in enumerate(tasks):
+            v = acc.get((m, t, "3"))
+            if v is not None:
+                cells.append((xi, yi, v * 100))
+    coords = "\n".join(f"    ({x},{y}) [{v:.1f}]" for x, y, v in cells)
+    nodes = "\n".join(
+        f"\\node[font=\\scriptsize, text={'white' if v > 22 else 'black'}] "
+        f"at (axis cs:{x},{y}) {{{v:.1f}}};"
+        for x, y, v in cells
+    )
+    tex = f"""% Auto-generated by scripts/make_figures.py — do not edit by hand.
+\\begin{{figure}}[t]
+\\centering
+\\begin{{tikzpicture}}
+\\begin{{axis}}[
+    width=0.86\\columnwidth, height=3.9cm,
+    enlargelimits=false, axis on top,
+    colormap={{olifantseq}}{{color=(white) rgb255=(13,54,107)}},
+    colorbar, colorbar style={{width=8pt, tick label style={{font=\\scriptsize}}}},
+    xtick={{0,1,2}}, xticklabels={{general, medical, legal}},
+    ytick={{0,1,2,3}},
+    yticklabels={{fineweb, wikitext, pubmed, eurlex}},
+    tick label style={{font=\\small}},
+    point meta min=0, point meta max=40,
+]
+\\addplot[matrix plot*, mesh/cols=3, point meta=explicit] coordinates {{
+{coords}
+}};
+{nodes}
+\\end{{axis}}
+\\end{{tikzpicture}}
+\\caption{{Acceptance rate (\\%) of each Olifant variant per task ($k$=3, local
+verifier). The domain diagonal (pubmed on medical, eurlex on legal) is
+where memory-based drafting earns its speedups; general-corpus models transfer
+moderately, and cross-domain specialists collapse.}}
+\\label{{fig:heatmap}}
+\\end{{figure}}
+"""
+    return tex
+
+
+def main() -> None:
+    FIGDIR.mkdir(parents=True, exist_ok=True)
+    nodist = block_means(ROOT / "results" / "results_nodist.csv", "tokens_per_second")
+    kv = block_means(ROOT / "results" / "results_kv.csv", "tokens_per_second")
+    e_unc = energy_rows(ROOT / "results" / "energy_full.csv")
+    e_kv = energy_rows(ROOT / "results" / "energy_kv.csv")
+
+    (FIGDIR / "fig_speedup_k.tex").write_text(make_speedup_figure(nodist, kv, e_unc))
+    (FIGDIR / "fig_energy_ladder.tex").write_text(make_ladder_figure(e_unc, e_kv))
+    (FIGDIR / "fig_domain_heatmap.tex").write_text(make_heatmap_figure(nodist))
+    for f in ("fig_speedup_k.tex", "fig_energy_ladder.tex", "fig_domain_heatmap.tex"):
+        print(f"wrote {FIGDIR / f}")
+
+
+if __name__ == "__main__":
+    main()

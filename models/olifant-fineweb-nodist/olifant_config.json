@@ -1,0 +1,7 @@
+{
+  "ibase": "fineweb_edu_sample.tok.ibase",
+  "tokenizer": "mistralai/Mistral-7B-v0.1",
+  "window_size": 4,
+  "algorithm": "a1",
+  "distribution": false
+}
