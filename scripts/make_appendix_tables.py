@@ -50,11 +50,12 @@ def load(path: Path):
     return acc, mal
 
 
-def emit(name: str, label: str, caption: str, acc, mal) -> str:
+def emit(name: str, label: str, caption: str, acc, mal, placement: str = "htbp") -> str:
     lines = []
-    lines.append("\\begin{table*}[t]")
+    lines.append(f"\\begin{{table}}[{placement}]")
     lines.append("\\centering")
-    lines.append("\\small")
+    lines.append("\\footnotesize")
+    lines.append("\\setlength{\\tabcolsep}{2pt}")
     cols = "l" + "rr" * len(KS)
     lines.append(f"\\begin{{tabular}}{{l{cols[1:]}}}")
     lines.append("\\toprule")
@@ -82,7 +83,7 @@ def emit(name: str, label: str, caption: str, acc, mal) -> str:
     lines.append("\\end{tabular}")
     lines.append(f"\\caption{{{caption}}}")
     lines.append(f"\\label{{{label}}}")
-    lines.append("\\end{table*}")
+    lines.append("\\end{table}")
     return "\n".join(lines)
 
 
@@ -103,7 +104,7 @@ def main() -> None:
         "Complete acceptance rates (\\%) and mean accepted lengths (MAL) for "
         "all draft models, tasks, and draft lengths $k$, \\textbf{KV-cached} "
         "verifier regime (100 prompts per task).",
-        acc_c, mal_c))
+        acc_c, mal_c, placement="t"))
 
 
 if __name__ == "__main__":
