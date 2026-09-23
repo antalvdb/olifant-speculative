@@ -44,6 +44,7 @@ from olifant_speculative.benchmark.datasets import (
 )
 from olifant_speculative.benchmark.metrics import compute_rouge_l
 from olifant_speculative.decoder_kv import KVSpeculativeDecoder
+from olifant_speculative.decoder_kv_penalty import PenalizedKVSpeculativeDecoder
 from olifant_speculative.draft_models.prompt_lookup_ref import (
     GatedPromptLookupDraftModel,
     PromptLookupRefDraftModel,
@@ -125,6 +126,9 @@ def main() -> None:
     parser.add_argument("--n-prompts", type=int, default=100)
     parser.add_argument("--max-tokens", type=int, default=100)
     parser.add_argument("--max-ngram", type=int, default=3)
+    parser.add_argument("--repetition-penalty", type=float, default=None,
+                        help="CTRL repetition penalty theta on the verifier (greedy); "
+                             "omit for plain greedy decoding")
     parser.add_argument("--arms", nargs="+",
                         default=["pld-earliest", "pld-recent", "token-ngram"])
     parser.add_argument("--output", default="results/results_pld_kv.csv")
@@ -173,8 +177,13 @@ def main() -> None:
                 if (task, strategy, k) in done:
                     continue
                 drafter = arms.get(strategy)
-                decoder = KVSpeculativeDecoder(draft_model=drafter, verifier=verifier,
-                                               k=k or 1)
+                if args.repetition_penalty:
+                    decoder = PenalizedKVSpeculativeDecoder(
+                        draft_model=drafter, verifier=verifier, k=k or 1,
+                        theta=args.repetition_penalty)
+                else:
+                    decoder = KVSpeculativeDecoder(draft_model=drafter, verifier=verifier,
+                                                   k=k or 1)
                 logger.info("Block %s / %s / k=%d", task, strategy, k)
                 t_block = time.time()
                 for prompt in prompts:
@@ -204,7 +213,9 @@ def main() -> None:
                     record = {"strategy": strategy, "task": task, "k": k,
                               "prompt_id": prompt.id, "text": gen.text,
                               "steps": gen.steps, "step_times": gen.step_times}
-                    if drafter and drafter.context_ids is not None:
+                    if getattr(decoder, "last_ids", None) is not None:
+                        record["ids"] = decoder.last_ids
+                    elif drafter and drafter.context_ids is not None:
                         n_prompt = len(tok.encode(prompt.text, add_special_tokens=True))
                         record["ids"] = drafter.context_ids[n_prompt:n_prompt + args.max_tokens]
                     ids_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
