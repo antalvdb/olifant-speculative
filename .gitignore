@@ -57,7 +57,7 @@ benchmarks/run_ablation.py
 benchmarks/ood_eval.py
 tests/test_session_ngram.py
 tests/test_session_ibl.py
-scripts/make_figures_eacl.py
+scripts/make_figures_arr.py
 
 # Side experiments not covered by the paper
 benchmarks/run_benchmark_mlx.py
