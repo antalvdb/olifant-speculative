@@ -36,7 +36,7 @@ SETS = {
              ["sample-T0.7-s0", "sample-T1.0-s0"]),
     "sweep": (["ratio>=0.3", "ratio>=0.2", "ratio>=0.1"], ["sample-T0.3-s0", "sample-T0.5-s0"]),
 }
-SET = sys.argv[2] if len(sys.argv) > 2 else "main"
+SET = sys.argv[2] if __name__ == "__main__" and len(sys.argv) > 2 else "main"
 LENIENT, SAMPLES = SETS[SET]
 _SUFFIX = "" if SET == "main" else f"_{SET}"
 STATE = L.STUDY / f"lenient_judge_batch{_SUFFIX}.json"
