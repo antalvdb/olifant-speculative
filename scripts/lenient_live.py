@@ -11,6 +11,9 @@ Acceptance of draft token x at a position whose verifier distribution is p:
   exact      x is the top-1 (lossless greedy, the papers' rule)
   typical    p(x) > min(0.09, 0.3 * exp(-H(p)))  (Medusa defaults)
   rank<=r    x is among the verifier's r most likely tokens, r in 2, 3, 5, 10
+  ratio>=a   p(x) >= a * p(top-1): accept only near-ties (GUARDED_RULES)
+  ...+norep  as the rule, but never accept a non-top-1 token that would repeat a
+             4-gram of the generated text (against copy loops)
 At the first rejected position the verifier's top-1 is emitted; after a fully
 accepted draft, its top-1 at the last position (the bonus token).
 
@@ -55,6 +58,8 @@ OLIFANT_IBASE = {"general_text": "olifant-wikitext", "rewrite": "olifant-wikitex
                  "legal": "olifant-eurlex", "correct_en": "olifant-wikitext",
                  "correct_nl": "olifant-dutch-wiki"}
 RULES = ["exact", "typical", "rank<=2", "rank<=3", "rank<=5", "rank<=10"]
+GUARDED_RULES = ["ratio>=0.5", "ratio>=0.5+norep", "rank<=10+norep"]
+SWEEP_RULES = ["ratio>=0.3", "ratio>=0.2", "ratio>=0.1"]  # threshold sweep, pld+olifant only
 DRAFTERS = ["pld", "olifant", "pld+olifant"]
 K = {"pld": 8, "olifant": 4}
 MAX_TOKENS = 300
@@ -123,10 +128,26 @@ class Verifier:
         self.torch.mps.empty_cache()
 
 
-def accept(rule, lp, x):
-    """lp: log-probabilities at one position (tensor); x: draft id."""
+def repeats(gen, x, n=4):
+    """Whether the n-gram that x would end already occurs in the generated text."""
+    if len(gen) < n:
+        return False
+    g = tuple(gen[-(n - 1):]) + (x,)
+    return any(tuple(gen[i:i + n]) == g for i in range(len(gen) - n + 1))
+
+
+def accept(rule, lp, x, gen=()):
+    """lp: log-probabilities at one position (tensor); x: draft id; gen: tokens
+    generated so far (for the +norep guard)."""
+    if int(lp.argmax()) == x:
+        return True
+    rule, _, guard = rule.partition("+")
+    if guard == "norep" and repeats(list(gen), x):
+        return False
     if rule == "exact":
-        return int(lp.argmax()) == x
+        return False
+    if rule.startswith("ratio>="):
+        return float(lp[x] - lp.max()) >= math.log(float(rule[7:]))
     if rule == "typical":
         p = lp.exp()
         ent = float(-(p * lp).sum())
@@ -182,7 +203,7 @@ def decode(ver, prompt, drafter, rule, oli):
         proposed += len(draft)
         new, new_lp = [], []
         for j, x in enumerate(draft):
-            if not accept(rule, lps[j], x):
+            if not accept(rule, lps[j], x, out + new):
                 cache.crop(n + 1 + j)
                 nxt = int(lps[j].argmax())
                 new_lp_next = float(lps[j][nxt])
@@ -237,7 +258,7 @@ def summary():
           "lp = mean log-prob under the verifier; clean = similarity to the clean "
           "source (correction tasks)")
     for t in TASKS:
-        keys = [(d, ru) for d in DRAFTERS for ru in RULES if (t, d, ru) in agg]
+        keys = [(d, ru) for d in DRAFTERS for ru in RULES + GUARDED_RULES + SWEEP_RULES if (t, d, ru) in agg]
         if not keys:
             continue
         # Greedy's own similarity to the clean source, once per prompt.
