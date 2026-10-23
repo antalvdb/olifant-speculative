@@ -253,7 +253,7 @@ def summary():
     rows = [json.loads(l) for l in SCORES.open()]
     print("tau = target tokens per verifier pass (pooled: total tokens / total rounds); "
           "lossless, teacher-forced")
-    for kind in ("real", "qwen", "style", "lora"):
+    for kind in ("real", "qwen", "style", "lora", "lora-long"):
         rs = [r for r in rows if r["kind"] == kind]
         if not rs:
             continue

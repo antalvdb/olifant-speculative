@@ -14,7 +14,9 @@
    (does own memory now beat other memory?). The adapter also serves as a
    style meter: style shift = mean log-prob of a text under the author's
    adapter minus under the base model, for the real, greedy and lenient
-   continuations.
+   continuations. The adapters learn to stop early (short replies in the
+   history), so "lora-long" repeats the greedy continuation with EOS blocked
+   until the length of the author's real continuation (min_new_tokens).
 
 Judge (Claude Opus 5.5, Batch API): each lenient condition against greedy,
 both A/B orders, with five of the author's earlier emails shown; two verdicts
@@ -22,11 +24,12 @@ per pair: which continuation sounds more like the author, which is better.
 
     python scripts/enron_personal_followup.py lenient
     python scripts/enron_personal_followup.py lora [--max-emails 800]
+    python scripts/enron_personal_followup.py lora-long   # length-matched lora targets
     python scripts/enron_personal_followup.py judge-submit | judge-collect | judge-summary
     python scripts/enron_personal_followup.py summary
 
 Output: results/edge_study/enron_lenient.jsonl, enron_lora/<author>/ (adapters),
-enron_targets.jsonl (kind "lora"), enron_style.jsonl, enron_judge{,_batch}.json[l].
+enron_targets.jsonl (kinds "lora", "lora-long"), enron_style.jsonl, enron_judge{,_batch}.json[l].
 """
 from __future__ import annotations
 
@@ -307,6 +310,42 @@ def lora(max_emails):
         ver.release()
 
 
+def lora_long():
+    """Greedy adapter continuations at least as long as the real continuation."""
+    import torch
+    from peft import PeftModel
+
+    _, targets = load()
+    have = {(t["author"], t["i"], t["kind"]) for t in targets}
+    ver = L.Verifier()
+    base = ver.model
+    for a in E.AUTHORS:
+        real = {t["i"]: t for t in targets if t["author"] == a and t["kind"] == "real"}
+        mine = {t["i"]: t for t in targets if t["author"] == a and t["kind"] == "qwen"}
+        if all((a, i, "lora-long") in have for i in mine):
+            continue
+        model = PeftModel.from_pretrained(base, str(LORA_DIR / a))
+        model.eval()
+        for i, t in mine.items():
+            if (a, i, "lora-long") in have:
+                continue
+            n = min(len(real[i]["target"]), L.MAX_TOKENS)
+            with torch.no_grad():
+                g = model.generate(input_ids=torch.tensor([t["prompt"]], device="mps"), do_sample=False,
+                                   min_new_tokens=n, max_new_tokens=L.MAX_TOKENS,
+                                   pad_token_id=ver.tok.eos_token_id)
+            toks = [x for x in g[0, len(t["prompt"]):].tolist() if x not in ver.eos]
+            ver.release()
+            row = {"author": a, "i": i, "kind": "lora-long", "prompt": t["prompt"], "user": t["user"],
+                   "target": toks, "text": ver.tok.decode(toks), "min_new_tokens": n}
+            with E.TARGETS.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            print(f"  {a:16s} {i:2d} lora-long {len(toks):4d} tok (min {n:3d}) "
+                  f"sim_real {L.word_sim(row['text'], real[i]['text']):.3f}", flush=True)
+        base = model.unload()
+        ver.release()
+
+
 JUDGE_PROMPT = """Below are some earlier emails by {name}, then the opening of a new \
 email by {name} and two possible continuations of it (A and B), written by language \
 models. Both may be cut off at a length limit; an unfinished end is not a fault.
@@ -471,14 +510,14 @@ def summary():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["lenient", "lora", "judge-submit", "judge-collect",
+    ap.add_argument("cmd", choices=["lenient", "lora", "lora-long", "judge-submit", "judge-collect",
                                     "judge-summary", "summary"])
     ap.add_argument("--max-emails", type=int, default=800, help="training emails per author")
     args = ap.parse_args()
     if args.cmd == "lora":
         lora(args.max_emails)
     else:
-        {"lenient": lenient, "judge-submit": judge_submit, "judge-collect": judge_collect,
+        {"lenient": lenient, "lora-long": lora_long, "judge-submit": judge_submit, "judge-collect": judge_collect,
          "judge-summary": judge_summary, "summary": summary}[args.cmd]()
 
 

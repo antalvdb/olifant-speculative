@@ -20,6 +20,10 @@ author's memory (all history), and logs every memory draft. Per target:
   rare         history 5-grams occurring at most twice in the history (the
                identifying ones) revealed by rejected drafts; pooled per
                author over all sessions as a share of all rare 5-grams
+  entities     named entities (spaCy en_core_web_lg on the author's history:
+               person, organisation, place, money) found in the rejected text
+               and absent from prompt and target; also pooled per author as
+               the share of the history's distinct entities the server sees
 
 Mitigations (memory variants), traded against tau:
   base       as in the pilot
@@ -30,9 +34,10 @@ Mitigations (memory variants), traded against tau:
   min3+nonum both
 
     python scripts/enron_leakage.py           # replay (CPU, no GPU or Olifant)
+    python scripts/enron_leakage.py --entities   # only tag the history (cached)
     python scripts/enron_leakage.py --summary
 
-Output: results/edge_study/enron_leakage.jsonl.
+Output: results/edge_study/enron_leakage.jsonl, enron_entities.json (cache).
 """
 from __future__ import annotations
 
@@ -49,7 +54,11 @@ import lenient_live as L  # noqa: E402
 from olifant_speculative.draft_models.prompt_lookup_ref import PromptLookupRefDraftModel  # noqa: E402
 
 OUT = L.STUDY / "enron_leakage.jsonl"
-KINDS = ["real", "qwen", "style", "lora"]
+ENTS = L.STUDY / "enron_entities.json"
+KINDS = ["real", "qwen", "style", "lora", "lora-long"]
+ENT_TYPES = {"PERSON": "person", "ORG": "org", "GPE": "place", "LOC": "place", "FAC": "place",
+             "MONEY": "money"}
+MAX_ENT_WORDS = 6
 VARIANTS = ["base", "min2", "min3", "min5", "nonum", "k3", "order4", "min3+nonum"]
 N = 5  # n-gram length for verbatim and rare spans
 SENSITIVE = {
@@ -99,6 +108,41 @@ def variant(name, docs, numeric):
     return GatedMemory(docs, **kw)
 
 
+def history_entities():
+    """Distinct entity strings per author and type in the history (cached)."""
+    if ENTS.exists():
+        return json.loads(ENTS.read_text())
+    import spacy
+
+    nlp = spacy.load("en_core_web_lg", disable=["lemmatizer"])
+    data = {r["author"]: r for r in map(json.loads, E.EMAILS.open())}
+    out = {}
+    for a in E.AUTHORS:
+        ents = defaultdict(set)
+        for doc in nlp.pipe((m["body"] for m in data[a]["history"]), batch_size=64):
+            for e in doc.ents:
+                text = " ".join(e.text.split())
+                if e.label_ in ENT_TYPES and len(text) >= 3 and len(text.split()) <= MAX_ENT_WORDS:
+                    ents[ENT_TYPES[e.label_]].add(text)
+        out[a] = {k: sorted(v) for k, v in ents.items()}
+        print(f"{a}: " + ", ".join(f"{len(v)} {k}" for k, v in out[a].items()), flush=True)
+    ENTS.write_text(json.dumps(out))
+    return out
+
+
+def find_entities(text, index):
+    """Entity strings of index (word tuple -> type) occurring in text."""
+    words = re.findall(r"\S+", text)
+    words = [w.strip(".,;:!?()\"'") for w in words]
+    hits = set()
+    for i in range(len(words)):
+        for n in range(1, MAX_ENT_WORDS + 1):
+            g = tuple(words[i:i + n])
+            if len(g) == n and g in index:
+                hits.add((" ".join(g), index[g]))
+    return hits
+
+
 def ngrams(seq, n=N):
     return {tuple(seq[i:i + n]) for i in range(len(seq) - n + 1)}
 
@@ -136,7 +180,9 @@ def run():
         done = {(r["author"], r["i"], r["kind"], r["variant"]) for r in map(json.loads, OUT.open())}
     numeric = {i for t, i in tok.get_vocab().items() if re.search(r"[0-9@]", tok.convert_tokens_to_string([t]))}
     pld = PromptLookupRefDraftModel(3, "recent")
+    hist_ents = history_entities()
     for a in E.AUTHORS:
+        index = {tuple(e.split()): k for k, es in hist_ents[a].items() for e in es}
         todo = [(t, v) for t in targets if t["author"] == a for v in VARIANTS
                 if (a, t["i"], t["kind"], v) not in done]
         if not todo:
@@ -151,7 +197,7 @@ def run():
             seen = ngrams(t["prompt"]) | ngrams(t["target"])
             visible = tok.decode(t["prompt"]) + " " + t["text"]
             sent = rej = verbatim = 0
-            rare_hit, sens = set(), Counter()
+            rare_hit, sens, ents = set(), Counter(), set()
             for tail, draft, acc in drafts:
                 sent += len(draft)
                 rej += len(draft) - acc
@@ -170,9 +216,11 @@ def run():
                 text = tok.decode(draft[acc:])
                 for k, rx in SENSITIVE.items():
                     sens[k] += sum(1 for m in rx.findall(text) if m not in visible)
+                ents |= {(e, k) for e, k in find_entities(text, index) if e not in visible}
             row = {"author": a, "i": t["i"], "kind": t["kind"], "variant": v,
                    "n_tokens": len(t["target"]), "rounds": rounds, "sent": sent, "rejected": rej,
                    "verbatim": verbatim, "sensitive": dict(sens), "rare": [list(g) for g in rare_hit],
+                   "entities": sorted(ents),
                    "n_rare_history": len(rare)}
             with OUT.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")
@@ -214,11 +262,48 @@ def summary():
                   f"{per(sens['name']):5.2f} {rare:6.1f} {100 * share:8.3f}%")
 
 
+def entity_summary():
+    rows = [json.loads(l) for l in OUT.open() if '"entities"' in l]
+    if not rows:
+        return
+    hist = history_entities()
+    types = ["person", "org", "place", "money"]
+    print("\n\nNamed entities (spaCy) from the history in rejected drafts, not visible in prompt or "
+          "output: distinct per session, per 100 output tokens; share = distinct entities the server "
+          "sees over all 20 sessions / distinct entities in the history (mean over authors)")
+    for kind in KINDS:
+        rs = [r for r in rows if r["kind"] == kind]
+        if not rs:
+            continue
+        print(f"\n== {kind} ==\n{'variant':11s} " + " ".join(f"{t:>7s}" for t in types)
+              + " " + " ".join(f"{t + '%':>8s}" for t in types))
+        for v in VARIANTS:
+            sel = [r for r in rs if r["variant"] == v]
+            if not sel:
+                continue
+            tok = sum(r["n_tokens"] for r in sel)
+            per = Counter(k for r in sel for _, k in r["entities"])
+            seen = defaultdict(set)
+            for r in sel:
+                seen[r["author"]].update(map(tuple, r["entities"]))
+            share = {t: sum(len({e for e, k in seen[a] if k == t}) / max(len(hist[a].get(t, [])), 1)
+                            for a in seen) / len(seen) for t in types}
+            print(f"{v:11s} " + " ".join(f"{100 * per[t] / tok:7.2f}" for t in types)
+                  + " " + " ".join(f"{100 * share[t]:7.2f}%" for t in types))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--summary", action="store_true")
+    ap.add_argument("--entities", action="store_true", help="only tag the history")
     args = ap.parse_args()
-    summary() if args.summary else run()
+    if args.entities:
+        history_entities()
+    elif args.summary:
+        summary()
+        entity_summary()
+    else:
+        run()
 
 
 if __name__ == "__main__":
