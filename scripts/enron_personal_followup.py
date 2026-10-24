@@ -25,6 +25,7 @@ per pair: which continuation sounds more like the author, which is better.
     python scripts/enron_personal_followup.py lenient
     python scripts/enron_personal_followup.py lora [--max-emails 800]
     python scripts/enron_personal_followup.py lora-long   # length-matched lora targets
+    python scripts/enron_personal_followup.py lora --min-words 60   # variant lora60
     python scripts/enron_personal_followup.py judge-submit | judge-collect | judge-summary
     python scripts/enron_personal_followup.py summary
 
@@ -158,13 +159,13 @@ def lenient():
                   f"lp {res['mean_logprob']:.3f}", flush=True)
 
 
-def train_adapter(ver, a, history, max_emails, log):
+def train_adapter(ver, a, history, max_emails, log, min_words=MIN_TRAIN_WORDS):
     import torch
     from peft import LoraConfig, get_peft_model
 
     exs = []
     for m in reversed(history):
-        if len(m["body"].split()) < MIN_TRAIN_WORDS:
+        if len(m["body"].split()) < min_words:
             continue
         op, rest = E.opening(m["body"])
         p = ver.chat_ids(E.prompt(a, m["subject"], op))
@@ -240,9 +241,13 @@ def mean_lp(model, prompt_ids, toks):
     return float(lp.mean())
 
 
-def lora(max_emails):
+def lora(max_emails, min_words=MIN_TRAIN_WORDS):
+    """Train or load the adapters, write their targets and (default variant) style
+    scores. With min_words other than the default the variant is "lora<min_words>"
+    (own adapter directory and target kind, no style scores)."""
     import torch
 
+    kind = "lora" if min_words == MIN_TRAIN_WORDS else f"lora{min_words}"
     data, targets = load()
     lenient_rows = [json.loads(l) for l in LENIENT.open()] if LENIENT.exists() else []
     have = {(t["author"], t["i"], t["kind"]) for t in targets}
@@ -256,7 +261,7 @@ def lora(max_emails):
         print(msg, flush=True)
 
     for a in E.AUTHORS:
-        path = LORA_DIR / a
+        path = LORA_DIR / a if kind == "lora" else LORA_DIR.with_name(LORA_DIR.name + kind[4:]) / a
         if (path / "adapter_config.json").exists():
             from peft import PeftModel
 
@@ -265,7 +270,7 @@ def lora(max_emails):
             log(f"{a}: adapter loaded")
         else:
             log(f"{a}: training")
-            model, info = train_adapter(ver, a, data[a]["history"], max_emails, log)
+            model, info = train_adapter(ver, a, data[a]["history"], max_emails, log, min_words)
             path.mkdir(parents=True, exist_ok=True)
             model.save_pretrained(str(path))
             (path / "train_info.json").write_text(json.dumps(info))
@@ -274,18 +279,23 @@ def lora(max_emails):
         mine = {t["i"]: t for t in targets if t["author"] == a and t["kind"] == "qwen"}
         real = {t["i"]: t for t in targets if t["author"] == a and t["kind"] == "real"}
         for i, t in mine.items():
-            if (a, i, "lora") in have:
+            if (a, i, kind) in have:
                 continue
             with torch.no_grad():
                 g = model.generate(input_ids=torch.tensor([t["prompt"]], device="mps"), do_sample=False,
                                    max_new_tokens=L.MAX_TOKENS, pad_token_id=ver.tok.eos_token_id)
             toks = [x for x in g[0, len(t["prompt"]):].tolist() if x not in ver.eos]
             ver.release()
-            row = {"author": a, "i": i, "kind": "lora", "prompt": t["prompt"], "user": t["user"],
+            row = {"author": a, "i": i, "kind": kind, "prompt": t["prompt"], "user": t["user"],
                    "target": toks, "text": ver.tok.decode(toks)}
             with E.TARGETS.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")
-            log(f"  {a:16s} {i:2d} lora {len(toks):4d} tok sim_real {L.word_sim(row['text'], real[i]['text']):.3f}")
+            log(f"  {a:16s} {i:2d} {kind} {len(toks):4d} tok sim_real {L.word_sim(row['text'], real[i]['text']):.3f}")
+        if kind != "lora":
+            base = model.unload()
+            ver.model = base
+            ver.release()
+            continue
         # Style meter: every continuation of this author's test openings.
         lora_t = {t["i"]: t for t in map(json.loads, E.TARGETS.open())
                   if t["author"] == a and t["kind"] == "lora"}
@@ -513,9 +523,11 @@ def main():
     ap.add_argument("cmd", choices=["lenient", "lora", "lora-long", "judge-submit", "judge-collect",
                                     "judge-summary", "summary"])
     ap.add_argument("--max-emails", type=int, default=800, help="training emails per author")
+    ap.add_argument("--min-words", type=int, default=MIN_TRAIN_WORDS,
+                    help="shortest training email in words (60 = the test selection; variant lora60)")
     args = ap.parse_args()
     if args.cmd == "lora":
-        lora(args.max_emails)
+        lora(args.max_emails, args.min_words)
     else:
         {"lenient": lenient, "lora-long": lora_long, "judge-submit": judge_submit, "judge-collect": judge_collect,
          "judge-summary": judge_summary, "summary": summary}[args.cmd]()

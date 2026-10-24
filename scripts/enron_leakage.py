@@ -55,7 +55,7 @@ from olifant_speculative.draft_models.prompt_lookup_ref import PromptLookupRefDr
 
 OUT = L.STUDY / "enron_leakage.jsonl"
 ENTS = L.STUDY / "enron_entities.json"
-KINDS = ["real", "qwen", "style", "lora", "lora-long"]
+KINDS = ["real", "qwen", "style", "lora", "lora-long", "lora60"]
 ENT_TYPES = {"PERSON": "person", "ORG": "org", "GPE": "place", "LOC": "place", "FAC": "place",
              "MONEY": "money"}
 MAX_ENT_WORDS = 6

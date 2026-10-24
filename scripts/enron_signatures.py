@@ -10,7 +10,9 @@ sign-offs, and how much survives a length match?
 2. Length match. The lora targets are short; "real-prefix" is the author's
    real continuation cut to the length of the lora continuation of the same
    opening, so lora and real can be compared at equal length. The
-   length-matched lora targets themselves ("lora-long") are scored as a kind.
+   length-matched lora targets themselves ("lora-long") are scored as a kind,
+   and so are the targets of adapters trained only on 60+ word emails
+   ("lora60", with its own "real-prefix60").
 
 Drafter stacks: pld, pld+other, pld+own-all (no Olifant; CPU only).
 
@@ -34,7 +36,7 @@ import lenient_live as L  # noqa: E402
 from olifant_speculative.draft_models.prompt_lookup_ref import PromptLookupRefDraftModel  # noqa: E402
 
 OUT = L.STUDY / "enron_signatures.jsonl"
-KINDS = ["real", "qwen", "style", "lora", "lora-long", "real-prefix"]
+KINDS = ["real", "qwen", "style", "lora", "lora-long", "lora60", "real-prefix", "real-prefix60"]
 STACKS = ["pld", "pld+other", "pld+own-all"]
 MIN_EMAILS, MIN_SHARE = 5, 0.01
 STAMP = re.compile(r"^\s*\d\d/\d\d/\d{2,4} \d\d:\d\d [AP]M\s*$")
@@ -74,10 +76,10 @@ def run():
     data = {r["author"]: r for r in map(json.loads, E.EMAILS.open())}
     targets = [json.loads(l) for l in E.TARGETS.open()]
     by_key = {(t["author"], t["i"], t["kind"]): t for t in targets}
-    for t in [t for t in targets if t["kind"] == "lora"]:
+    for t in [t for t in targets if t["kind"] in ("lora", "lora60")]:
         r = by_key[(t["author"], t["i"], "real")]
-        by_key[(t["author"], t["i"], "real-prefix")] = {**r, "kind": "real-prefix",
-                                                        "target": r["target"][:len(t["target"])]}
+        k = "real-prefix" + t["kind"][4:]
+        by_key[(t["author"], t["i"], k)] = {**r, "kind": k, "target": r["target"][:len(t["target"])]}
     bps = {a: boilerplate(d["history"]) for a, d in data.items()}
     enc = {}
     for a, d in data.items():
@@ -137,7 +139,7 @@ def summary():
                       + " ".join(f"{taus[s]:12.2f}" for s in STACKS)
                       + f" {taus['pld+own-all'] - taus['pld+other']:+9.2f}")
     print("\nPer author, pld+own-all minus pld+other (as-is -> stripped):")
-    for kind in ("real", "lora", "lora-long"):
+    for kind in ("real", "lora", "lora60"):
         cells = []
         for a in E.AUTHORS:
             g = []
