@@ -20,6 +20,9 @@ trailing signatures and sign-offs stripped (enron_signatures.strip):
                own+socio, own+random  the author's history plus the sociolect,
                         or plus emails of random other senders of the same
                         size (control, as the 2014 paper's random feeds)
+               socio20, socio10 (and their own+ / random variants)  the same
+                        with only the 20 or 10 closest correspondents (ranked
+                        by min(written to, received from))
              hit rate = share of positions where the proposal is the author's
              token (no proposal counts as a miss)
   combined   verifier plus drafter under a lenient rule (lenient_live.accept):
@@ -29,6 +32,7 @@ trailing signatures and sign-offs stripped (enron_signatures.strip):
     python scripts/enron_nexttoken.py prepare   # sociolects, proposals (CPU)
     python scripts/enron_nexttoken.py score     # verifier passes (GPU)
     python scripts/enron_nexttoken.py summary
+    python scripts/enron_nexttoken.py significance   # paired bootstrap over emails
 
 Output: results/edge_study/enron_nt_{proposals,scores}.jsonl, enron_nt_socio.json.
 """
@@ -50,7 +54,8 @@ from olifant_speculative.draft_models.prompt_lookup_ref import PromptLookupRefDr
 PROPOSALS = L.STUDY / "enron_nt_proposals.jsonl"
 SCORES = L.STUDY / "enron_nt_scores.jsonl"
 SOCIO = L.STUDY / "enron_nt_socio.json"
-MEMS = ["own", "other", "socio", "own+socio", "own+random"]
+SOCIO_SIZES = ["", "20", "10"]  # all correspondents, top 20, top 10
+MEMS = ["own", "other"] + [f"{m}{n}" for n in SOCIO_SIZES for m in ("socio", "own+socio", "own+random")]
 DRAFTERS = ["pld"] + [f"pld+{m}" for m in MEMS]
 VERIFIERS = ["base", "style", "lora", "lora60"]
 RULES = ["ratio>=0.5", "ratio>=0.2", "ratio>=0.1", "typical"]
@@ -100,38 +105,42 @@ def prepare():
         before = df[df["date"] < cutoff]
         sent = Counter(x for to in before[before["from"] == addr]["to"] for x in to)
         recv = Counter(before[before["to"].apply(lambda to: addr in to)]["from"])
-        corr = {x for x in sent if x != addr and sent[x] >= MIN_MAIL and recv[x] >= MIN_MAIL}
+        ranked = sorted((x for x in sent if x != addr and sent[x] >= MIN_MAIL and recv[x] >= MIN_MAIL),
+                        key=lambda x: -min(sent[x], recv[x]))
         bp = S.boilerplate(data[a]["history"])
         own = [tok.encode(S.strip(m["body"], bp), add_special_tokens=False) for m in data[a]["history"]]
         n_own = sum(map(len, own))
         seen = {" ".join(m["body"].split()) for m in data[a]["history"] + data[a]["test"]}
-        cs = before[before["from"].isin(corr)].sort_values("date", ascending=False)
-        socio, n_socio = mail_docs(cs["body"], tok, n_own, set(seen))
-        others = before[~before["from"].isin(corr | {addr})].sample(frac=1.0, random_state=0)
-        rnd, n_rnd = mail_docs(others["body"], tok, n_socio, set(seen))
         other = E.AUTHORS[(E.AUTHORS.index(a) + 1) % len(E.AUTHORS)]
         obp = S.boilerplate(data[other]["history"])
-        oth = [tok.encode(S.strip(m["body"], obp), add_special_tokens=False)
-               for m in data[other]["history"][-1000:]]
-        socio_info[a] = {"correspondents": len(corr), "socio_emails": len(socio), "socio_tokens": n_socio,
-                         "own_tokens": n_own, "random_tokens": n_rnd}
-        print(f"{a:16s} {len(corr):3d} correspondents; own {n_own} tokens, socio {len(socio)} emails "
-              f"{n_socio} tokens, random {n_rnd}", flush=True)
-        mems = {"own": E.Memory(own), "other": E.Memory(oth), "socio": E.Memory(socio),
-                "own+socio": E.Memory(own + socio), "own+random": E.Memory(own + rnd)}
+        docs = {"own": own, "other": [tok.encode(S.strip(m["body"], obp), add_special_tokens=False)
+                                      for m in data[other]["history"][-1000:]]}
+        socio_info[a] = {"own_tokens": n_own}
+        for n in SOCIO_SIZES:
+            corr = set(ranked[:int(n)] if n else ranked)
+            cs = before[before["from"].isin(corr)].sort_values("date", ascending=False)
+            socio, n_socio = mail_docs(cs["body"], tok, n_own, set(seen))
+            others = before[~before["from"].isin(set(ranked) | {addr})].sample(frac=1.0, random_state=0)
+            rnd, n_rnd = mail_docs(others["body"], tok, n_socio, set(seen))
+            docs[f"socio{n}"], docs[f"own+socio{n}"], docs[f"own+random{n}"] = socio, own + socio, own + rnd
+            socio_info[a][f"socio{n}"] = {"correspondents": len(corr), "emails": len(socio),
+                                          "tokens": n_socio, "random_tokens": n_rnd}
+            print(f"{a:16s} socio{n or '-all'}: {len(corr):3d} correspondents, {len(socio)} emails, "
+                  f"{n_socio} tokens (own {n_own}), random {n_rnd}", flush=True)
+        tg = {}
         for i in range(E.N_TEST):
             t = targets[(a, i)]
             target = tok.encode(S.strip(tok.decode(t["target"]), bp), add_special_tokens=False)
-            prop = {d: [] for d in DRAFTERS}
-            for j in range(len(target)):
-                ctx = t["prompt"] + target[:j]
-                p = pld.draft_ids(ctx, 1)
-                prop["pld"].append(p[0] if p else None)
-                for m, mem in mems.items():
-                    q = p or mem.draft_ids(ctx, 1)
-                    prop[f"pld+{m}"].append(q[0] if q else None)
-            rows.append({"author": a, "i": i, "target": target, "proposals": prop})
-        del mems
+            tg[i] = (t["prompt"], target, [pld.draft_ids(t["prompt"] + target[:j], 1) for j in range(len(target))])
+        prop = {i: {"pld": [p[0] if p else None for p in tg[i][2]]} for i in tg}
+        for m in MEMS:  # one memory at a time (memory use)
+            mem = E.Memory(docs[m])
+            for i, (prompt, target, pl) in tg.items():
+                prop[i][f"pld+{m}"] = [(pl[j] or mem.draft_ids(prompt + target[:j], 1) or [None])[0]
+                                       for j in range(len(target))]
+            del mem
+        for i, (_, target, _) in tg.items():
+            rows.append({"author": a, "i": i, "target": target, "proposals": prop[i]})
     SOCIO.write_text(json.dumps(socio_info, indent=1))
     with PROPOSALS.open("w", encoding="utf-8") as f:
         for r in rows:
@@ -213,6 +222,8 @@ def summary():
     props = {(r["author"], r["i"]): r for r in map(json.loads, PROPOSALS.open())}
     scores = [json.loads(l) for l in SCORES.open()] if SCORES.exists() else []
     info = json.loads(SOCIO.read_text())
+    info = {a: {"correspondents": v["socio"]["correspondents"], "socio_tokens": v["socio"]["tokens"],
+                "own_tokens": v["own_tokens"]} for a, v in info.items()}
     print("Next-token accuracy (%) on the authors' real continuations, signatures stripped; "
           "teacher-forced, pooled over positions")
     print("\nSociolects: " + "; ".join(f"{a.split('.')[1]} {v['correspondents']} corr., "
@@ -227,7 +238,7 @@ def summary():
         for d in DRAFTERS:
             hit = sum(p == y for r in rs for p, y in zip(r["proposals"][d], r["target"]))
             cov = sum(p is not None for r in rs for p in r["proposals"][d])
-            print(f"  {d:16s} hit {100 * hit / n:5.1f}  coverage {100 * cov / n:5.1f}  "
+            print(f"  {d:18s} hit {100 * hit / n:5.1f}  coverage {100 * cov / n:5.1f}  "
                   f"precision {100 * hit / max(cov, 1):5.1f}")
         print(f"\nVerifier alone and combined (rank-1 accuracy; top3 and mean log-prob for the verifier)")
         print(f"  {'verifier':8s} {'top1':>5s} {'top3':>5s} {'lp':>6s}   " + " ".join(
@@ -261,5 +272,71 @@ def summary():
                 for ru in RULES))
 
 
+def outcomes():
+    """Per email: {condition: (correct, positions)} for the drafters, verifiers and
+    combined systems; the unit for the bootstrap."""
+    props = {(r["author"], r["i"]): r for r in map(json.loads, PROPOSALS.open())}
+    per = {k: Counter() for k in props}
+    for k, r in props.items():
+        for d in DRAFTERS:
+            per[k][f"drafter:{d}"] = sum(p == y for p, y in zip(r["proposals"][d], r["target"]))
+        per[k]["n"] = len(r["target"])
+    for s in map(json.loads, SCORES.open()):
+        k = (s["author"], s["i"])
+        r, v = props[k], s["verifier"]
+        for j, (st, y) in enumerate(zip(s["stats"], r["target"])):
+            per[k][f"{v}:exact"] += st["top3"][0] == y
+            for d in DRAFTERS:
+                for rule in RULES:
+                    per[k][f"{v}+{d}:{rule}"] += choose(st, r["proposals"][d][j], rule) == y
+    return per
+
+
+COMPARISONS = [
+    ("drafter:pld+own", "drafter:pld+other"),
+    ("drafter:pld+own", "drafter:pld+socio"),
+    ("drafter:pld+socio", "drafter:pld+other"),
+    *[(f"drafter:pld+own+socio{n}", f"drafter:pld+own+random{n}") for n in SOCIO_SIZES],
+    *[(f"drafter:pld+socio{n}", "drafter:pld+socio") for n in SOCIO_SIZES[1:]],
+    ("style:exact", "base:exact"),
+    ("lora:exact", "base:exact"),
+    ("lora60:exact", "lora:exact"),
+    ("base+pld+own:ratio>=0.2", "base:exact"),
+    ("base+pld+own:ratio>=0.5", "base:exact"),
+    ("base+pld+own:ratio>=0.2", "base+pld+other:ratio>=0.2"),
+    ("base+pld+own:ratio>=0.5", "base+pld+other:ratio>=0.5"),
+    ("style+pld+own:ratio>=0.5", "style:exact"),
+    ("lora+pld+own:ratio>=0.5", "lora:exact"),
+    ("lora+pld+own:ratio>=0.2", "lora:exact"),
+    ("lora+pld+own:typical", "lora:exact"),
+]
+
+
+def significance(n_boot=10000):
+    """Paired bootstrap over emails (positions within an email are not
+    independent): accuracy difference A - B in points, 95% interval, and the
+    two-sided p (twice the share of resamples on the other side of zero)."""
+    import numpy as np
+
+    per = outcomes()
+    keys = sorted(per)
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, len(keys), size=(n_boot, len(keys)))
+    n = np.array([per[k]["n"] for k in keys], dtype=float)
+    print(f"Paired bootstrap over {len(keys)} emails, {n_boot} resamples; difference in accuracy "
+          f"points (pooled over positions), 95% interval, two-sided p; per-author sign: authors with A > B")
+    for a, b in COMPARISONS:
+        if not all(a in per[k] or a.startswith("drafter") for k in keys):
+            continue
+        x = np.array([per[k][a] - per[k][b] for k in keys], dtype=float)
+        obs = 100 * x.sum() / n.sum()
+        boot = 100 * x[idx].sum(1) / n[idx].sum(1)
+        lo, hi = np.percentile(boot, [2.5, 97.5])
+        p = min(1.0, 2 * min((boot <= 0).mean(), (boot >= 0).mean()))
+        wins = sum(sum(per[k][a] for k in keys if k[0] == au) > sum(per[k][b] for k in keys if k[0] == au)
+                   for au in E.AUTHORS)
+        print(f"  {a:28s} - {b:28s} {obs:+6.2f}  [{lo:+6.2f}, {hi:+6.2f}]  p={p:.4f}  {wins}/6")
+
+
 if __name__ == "__main__":
-    {"prepare": prepare, "score": score, "summary": summary}[sys.argv[1]]()
+    {"prepare": prepare, "score": score, "summary": summary, "significance": significance}[sys.argv[1]]()
