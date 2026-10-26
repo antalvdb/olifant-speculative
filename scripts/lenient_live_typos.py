@@ -42,6 +42,7 @@ def main():
     tok = AutoTokenizer.from_pretrained(L.MODEL)
     greedy = {(p["task"], p["prompt_id"]): p["greedy"] for p in L.load_prompts(10)}
     rows = [json.loads(l) for l in L.OUT.open()]
+    rows += [json.loads(l) for l in (L.STUDY / "lenient_sampling_ref.jsonl").open()]  # drafter "none"
     agg = defaultdict(lambda: [0.0, 0.0, 0])
     g = defaultdict(lambda: [0.0, 0.0, 0])
     for r in rows:
@@ -57,11 +58,10 @@ def main():
     for t in ("correct_en", "correct_nl"):
         b = g[t]
         print(f"\n== {t} ==  plain greedy: typos fixed {b[0]/b[2]:.3f}, other words kept {b[1]/b[2]:.3f}")
-        print(f"{'drafter':12s} {'rule':9s} {'fixed':>6s} {'kept':>6s}")
-        for d in L.DRAFTERS:
-            for ru in L.RULES:
-                a = agg[(t, d, ru)]
-                print(f"{d:12s} {ru:9s} {a[0]/a[2]:6.3f} {a[1]/a[2]:6.3f}")
+        print(f"{'drafter':12s} {'rule':16s} {'n':>3s} {'fixed':>6s} {'kept':>6s}")
+        for d, ru in sorted(k[1:] for k in agg if k[0] == t):
+            a = agg[(t, d, ru)]
+            print(f"{d:12s} {ru:16s} {a[2]:3d} {a[0]/a[2]:6.3f} {a[1]/a[2]:6.3f}")
 
 
 if __name__ == "__main__":

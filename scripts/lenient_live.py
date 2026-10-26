@@ -28,6 +28,9 @@ and for the correction tasks word-level similarity to the clean source text
 
     python scripts/lenient_live.py [--n 10] [--rules ...] [--drafters ...]
     python scripts/lenient_live.py --summary
+    python scripts/lenient_live.py --out lenient_live_clean.jsonl --drafters none ...
+        (timing run on a quiet machine; drafter "none" never drafts, so "none"
+        with "exact" is plain greedy decoding through the same code path)
 
 Output: results/edge_study/lenient_live.jsonl, one row per (task, prompt,
 drafter, rule); resumable.
@@ -258,7 +261,7 @@ def summary():
           "lp = mean log-prob under the verifier; clean = similarity to the clean "
           "source (correction tasks)")
     for t in TASKS:
-        keys = [(d, ru) for d in DRAFTERS for ru in RULES + GUARDED_RULES + SWEEP_RULES if (t, d, ru) in agg]
+        keys = [(d, ru) for d in DRAFTERS + ["none"] for ru in RULES + GUARDED_RULES + SWEEP_RULES if (t, d, ru) in agg]
         if not keys:
             continue
         # Greedy's own similarity to the clean source, once per prompt.
@@ -282,7 +285,11 @@ def main():
     ap.add_argument("--rules", nargs="+", default=RULES)
     ap.add_argument("--drafters", nargs="+", default=DRAFTERS)
     ap.add_argument("--tasks", nargs="+", default=TASKS)
+    ap.add_argument("--out", help="output file name in results/edge_study (default lenient_live.jsonl)")
     args = ap.parse_args()
+    global OUT
+    if args.out:
+        OUT = STUDY / args.out
     if args.summary:
         return summary()
 
