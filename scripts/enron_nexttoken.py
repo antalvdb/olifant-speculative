@@ -33,6 +33,7 @@ trailing signatures and sign-offs stripped (enron_signatures.strip):
     python scripts/enron_nexttoken.py score     # verifier passes (GPU)
     python scripts/enron_nexttoken.py summary
     python scripts/enron_nexttoken.py significance   # paired bootstrap over emails
+    python scripts/enron_nexttoken.py keystrokes     # keystrokes saved, per author
 
 Output: results/edge_study/enron_nt_{proposals,scores}.jsonl, enron_nt_socio.json.
 """
@@ -338,5 +339,68 @@ def significance(n_boot=10000):
         print(f"  {a:28s} - {b:28s} {obs:+6.2f}  [{lo:+6.2f}, {hi:+6.2f}]  p={p:.4f}  {wins}/6")
 
 
+KS_CONDS = ["drafter:pld", "drafter:pld+other", "drafter:pld+socio", "drafter:pld+own",
+            "base:exact", "style:exact", "lora:exact", "lora60:exact",
+            "base+pld+other:ratio>=0.2", "base+pld+own:ratio>=0.5", "base+pld+own:ratio>=0.2",
+            "lora+pld+own:ratio>=0.5", "lora60+pld+own:ratio>=0.5"]
+
+
+def keystrokes():
+    """Keystrokes saved with next-token suggestions, as in word prediction
+    (Stoop and van den Bosch 2014): at every position the system suggests one
+    token, given the true text so far; a correct suggestion is taken with one
+    keystroke instead of typing its characters. Saved = sum over correct
+    suggestions of (characters - 1), over all characters. No completion inside
+    a token, so a system that re-predicts after every typed letter saves more."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(L.MODEL)
+    props = {(r["author"], r["i"]): r for r in map(json.loads, PROPOSALS.open())}
+    clen = {}
+
+    def chars(x):
+        if x not in clen:
+            clen[x] = len(tok.decode([x]))
+        return clen[x]
+
+    total = Counter()
+    acc = Counter()
+    saved = Counter()
+    for k, r in props.items():
+        a = k[0]
+        total[a] += sum(chars(y) for y in r["target"])
+        total[("n", a)] += len(r["target"])
+        for d in DRAFTERS:
+            for p, y in zip(r["proposals"][d], r["target"]):
+                if p == y:
+                    acc[(f"drafter:{d}", a)] += 1
+                    saved[(f"drafter:{d}", a)] += max(chars(y) - 1, 0)
+    for s in map(json.loads, SCORES.open()):
+        k = (s["author"], s["i"])
+        r, v, a = props[k], s["verifier"], s["author"]
+        for j, (st, y) in enumerate(zip(s["stats"], r["target"])):
+            conds = {f"{v}:exact": st["top3"][0]}
+            for c in KS_CONDS:
+                if c.startswith(v + "+"):
+                    d, rule = c[len(v) + 1:].split(":")
+                    conds[c] = choose(st, r["proposals"][d][j], rule)
+            for c, x in conds.items():
+                if x == y:
+                    acc[(c, a)] += 1
+                    saved[(c, a)] += max(chars(y) - 1, 0)
+    authors = E.AUTHORS
+    print("Keystrokes saved (%) with one next-token suggestion per position, one keystroke to accept;"
+          " accuracy (%) in brackets. Mean characters per token "
+          f"{sum(total[a] for a in authors) / sum(total[('n', a)] for a in authors):.2f}")
+    print(f"{'condition':28s} {'all':>12s} " + " ".join(f"{a.split('.')[1][:10]:>12s}" for a in authors))
+    for c in KS_CONDS:
+        cells = [f"{100 * sum(saved[(c, a)] for a in authors) / sum(total[a] for a in authors):5.1f} "
+                 f"({100 * sum(acc[(c, a)] for a in authors) / sum(total[('n', a)] for a in authors):4.1f})"]
+        cells += [f"{100 * saved[(c, a)] / total[a]:5.1f} ({100 * acc[(c, a)] / total[('n', a)]:4.1f})"
+                  for a in authors]
+        print(f"{c:28s} " + " ".join(f"{x:>12s}" for x in cells))
+
+
 if __name__ == "__main__":
-    {"prepare": prepare, "score": score, "summary": summary, "significance": significance}[sys.argv[1]]()
+    {"prepare": prepare, "score": score, "summary": summary, "significance": significance,
+     "keystrokes": keystrokes}[sys.argv[1]]()
