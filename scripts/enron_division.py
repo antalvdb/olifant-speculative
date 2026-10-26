@@ -22,7 +22,10 @@ rate, coverage, keystrokes saved, and the paired bootstrap over emails.
 
     python scripts/enron_division.py prepare
     python scripts/enron_division.py summary
-    python scripts/enron_division.py controls   # random controls with seeds 1-4
+    python scripts/enron_division.py controls [unit ...]   # random controls, seeds 1-4
+    python scripts/enron_division.py controls-summary
+    python scripts/enron_division.py score      # verifier passes for combined systems (GPU)
+    python scripts/enron_division.py combined   # combined accuracy and bootstrap
 
 Output: results/edge_study/enron_division.jsonl (proposals),
 enron_division_info.json (unit sizes and overlap with correspondents).
@@ -226,7 +229,7 @@ CONTROLS = L.STUDY / "enron_division_controls.jsonl"
 SEEDS = [1, 2, 3, 4]
 
 
-def controls():
+def controls(only=("comm", "socio")):
     """More random controls, to see how much the control itself varies: for the
     community and for the correspondents (as defined in enron_nexttoken), the
     author's history plus random senders outside the unit, size-matched to the
@@ -251,8 +254,10 @@ def controls():
         sent = Counter(x for to in before[before["from"] == addr]["to"] for x in to)
         recv = Counter(before[before["to"].apply(lambda to: addr in to)]["from"])
         corr = {x for x in sent if x != addr and sent[x] >= N.MIN_MAIL and recv[x] >= N.MIN_MAIL}
-        units = {"comm": (community(before, addr), info[a]["comm"]["tokens"]),
-                 "socio": (corr, socio[a]["socio"]["tokens"])}
+        make = {"comm": lambda: (community(before, addr), info[a]["comm"]["tokens"]),
+                "corec": lambda: (corec_circle(before, addr), info[a]["corec"]["tokens"]),
+                "socio": lambda: (corr, socio[a]["socio"]["tokens"])}
+        units = {u: make[u]() for u in only}
         bp = S.boilerplate(data[a]["history"])
         own = [tok.encode(S.strip(m["body"], bp), add_special_tokens=False) for m in data[a]["history"]]
         seen = {" ".join(m["body"].split()) for m in data[a]["history"] + data[a]["test"]}
@@ -272,6 +277,12 @@ def controls():
                 print(f"{a:16s} {u:5s} seed {seed}: {n_rnd} random tokens (unit {n_unit})", flush=True)
         for i in range(E.N_TEST):
             rows.append({"author": a, "i": i, "proposals": prop[i]})
+    # Merge with controls already drawn for other units.
+    old = {(r["author"], r["i"]): r for r in map(json.loads, CONTROLS.open())} if CONTROLS.exists() else {}
+    for r in rows:
+        old.setdefault((r["author"], r["i"]), {"author": r["author"], "i": r["i"], "proposals": {}})[
+            "proposals"].update(r["proposals"])
+    rows = list(old.values())
     with CONTROLS.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r) + "\n")
@@ -293,7 +304,10 @@ def controls_summary(n_boot=10000):
     rng = np.random.default_rng(0)
     idx = rng.integers(0, len(keys), size=(n_boot, len(keys)))
     print("Hit rate (%) of the unit memory and of its random controls (seed 0 = original control)")
-    for unit, ctl0 in (("comm", "pld+own+rnd-comm"), ("socio", "pld+own+random")):
+    for unit, ctl0 in (("comm", "pld+own+rnd-comm"), ("corec", "pld+own+rnd-corec"),
+                       ("socio", "pld+own+random")):
+        if f"pld+own+rnd-{unit}-s{SEEDS[0]}" not in hits:
+            continue
         test = f"pld+own+{unit}"
         ctls = [ctl0] + [f"pld+own+rnd-{unit}-s{s}" for s in SEEDS]
         rates = [100 * hits[c].sum() / nn.sum() for c in ctls]
@@ -310,6 +324,134 @@ def controls_summary(n_boot=10000):
             print(f"  - {name:26s} {obs:+6.2f}  [{lo:+6.2f}, {hi:+6.2f}]  p={p:.4f}  {wins}/6")
 
 
+SCORES = L.STUDY / "enron_division_scores.jsonl"
+VERIFIERS = ["base", "style", "lora", "lora60"]
+
+
+def all_proposals():
+    base = {(r["author"], r["i"]): r for r in map(json.loads, N.PROPOSALS.open())}
+    for path in (OUT, CONTROLS):
+        for r in map(json.loads, path.open()):
+            base[(r["author"], r["i"])]["proposals"].update(r["proposals"])
+    return base
+
+
+def score():
+    """One teacher-forced pass per verifier and email, as enron_nexttoken.score,
+    storing the log-prob of every proposal of every memory (old and new), so all
+    combined systems are compared on the same run."""
+    import torch
+    from peft import PeftModel
+
+    props = all_proposals()
+    style_prompt = {(t["author"], t["i"]): t["prompt"] for t in map(json.loads, E.TARGETS.open())
+                    if t["kind"] == "style"}
+    real_prompt = {(t["author"], t["i"]): t["prompt"] for t in map(json.loads, E.TARGETS.open())
+                   if t["kind"] == "real"}
+    done = set()
+    if SCORES.exists():
+        done = {(r["author"], r["i"], r["verifier"]) for r in map(json.loads, SCORES.open())}
+    ver = L.Verifier()
+    base = ver.model
+
+    def stats(model, prompt, r):
+        target = r["target"]
+        with torch.no_grad():
+            x = torch.tensor([prompt + target], device="mps")
+            lg = model(input_ids=x).logits[0, len(prompt) - 1:-1].float()
+        lp = torch.log_softmax(lg, -1)
+        ent = -(lp.exp() * lp).sum(-1)
+        top = lp.topk(3, -1)
+        out = []
+        for j, y in enumerate(target):
+            cand = {p[j] for p in r["proposals"].values() if p[j] is not None} | {y}
+            out.append({"top3": top.indices[j].tolist(), "top_lp": float(top.values[j, 0]),
+                        "ent": float(ent[j]), "lp": {str(c): float(lp[j, c]) for c in cand}})
+        return out
+
+    def run(model, v, a):
+        for (au, i), r in sorted(props.items()):
+            if au != a or (a, i, v) in done or not r["target"]:
+                continue
+            prompt = style_prompt[(a, i)] if v == "style" else real_prompt[(a, i)]
+            st = stats(model, prompt, r)
+            ver.release()
+            with SCORES.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"author": a, "i": i, "verifier": v, "stats": st}) + "\n")
+        print(f"  {a} {v} done", flush=True)
+
+    for a in E.AUTHORS:
+        run(base, "base", a)
+        run(base, "style", a)
+        for v, d in (("lora", "enron_lora"), ("lora60", "enron_lora60")):
+            if all((a, i, v) in done for (au, i) in props if au == a):
+                continue
+            model = PeftModel.from_pretrained(base, str(L.STUDY / d / a))
+            model.eval()
+            run(model, v, a)
+            base = model.unload()
+            ver.release()
+
+
+COMBINED_DRAFTERS = ["pld+other", "pld+own", "pld+own+socio", "pld+own+comm", "pld+own+corec", "ctl:socio",
+                     "ctl:comm", "ctl:corec"]
+RULES = ["ratio>=0.5", "ratio>=0.2", "typical"]
+
+
+def combined(n_boot=10000):
+    """Accuracy of verifier + memory under the ratio and typical rules; ctl:unit
+    is the mean over the unit's random controls (seed 0 and seeds 1-4)."""
+    import numpy as np
+
+    props = all_proposals()
+    ctl = {"socio": ["pld+own+random"], "comm": ["pld+own+rnd-comm"], "corec": ["pld+own+rnd-corec"]}
+    for u in ctl:
+        ctl[u] += [f"pld+own+rnd-{u}-s{s}" for s in SEEDS]
+    per = defaultdict(Counter)
+    for sc in map(json.loads, SCORES.open()):
+        k, v = (sc["author"], sc["i"]), sc["verifier"]
+        r = props[k]
+        for j, (st, y) in enumerate(zip(sc["stats"], r["target"])):
+            per[k][f"{v}:exact"] += st["top3"][0] == y
+            for d in COMBINED_DRAFTERS:
+                ds = ctl[d[4:]] if d.startswith("ctl:") else [d]
+                ds = [x for x in ds if x in r["proposals"]]
+                for rule in RULES:
+                    per[k][f"{v}+{d}:{rule}"] += sum(N.choose(st, r["proposals"][x][j], rule) == y
+                                                     for x in ds) / max(len(ds), 1)
+    keys = sorted(per)
+    n = np.array([len(props[k]["target"]) for k in keys], dtype=float)
+    vs = [v for v in VERIFIERS if any(f"{v}:exact" in per[k] for k in keys)]
+    print("Accuracy (%) of verifier alone (exact) and with a memory under each rule; "
+          "ctl:unit = mean of that unit's random controls")
+    print(f"  {'verifier':8s} {'exact':>6s}  " + " ".join(f"{d.replace('pld+', '') + ':' + ru.replace('ratio>=', 'r'):>18s}"
+                                                       for d in COMBINED_DRAFTERS for ru in RULES[:2]))
+    for v in vs:
+        acc = lambda c: 100 * sum(per[k][c] for k in keys) / n.sum()
+        print(f"  {v:8s} {acc(v + ':exact'):6.2f}  " + " ".join(f"{acc(f'{v}+{d}:{ru}'):18.2f}"
+                                                         for d in COMBINED_DRAFTERS for ru in RULES[:2]))
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, len(keys), size=(n_boot, len(keys)))
+    comps = []
+    for v in vs:
+        for ru in RULES[:2]:
+            comps += [(f"{v}+pld+own+comm:{ru}", f"{v}+pld+own:{ru}"),
+                      (f"{v}+pld+own+socio:{ru}", f"{v}+pld+own:{ru}"),
+                      (f"{v}+pld+own+comm:{ru}", f"{v}+ctl:comm:{ru}"),
+                      (f"{v}+pld+own+socio:{ru}", f"{v}+ctl:socio:{ru}"),
+                      (f"{v}+pld+own+corec:{ru}", f"{v}+ctl:corec:{ru}"),
+                      (f"{v}+pld+own+comm:{ru}", f"{v}:exact")]
+    print(f"\nPaired bootstrap over {len(keys)} emails: difference in points, 95% interval, p, authors with A > B")
+    for a, b in comps:
+        x = np.array([per[k][a] - per[k][b] for k in keys], dtype=float)
+        obs = 100 * x.sum() / n.sum()
+        boot = 100 * x[idx].sum(1) / n[idx].sum(1)
+        lo, hi = np.percentile(boot, [2.5, 97.5])
+        p = min(1.0, 2 * min((boot <= 0).mean(), (boot >= 0).mean()))
+        wins = sum(sum(x[j] for j, k in enumerate(keys) if k[0] == au) > 0 for au in E.AUTHORS)
+        print(f"  {a:34s} - {b:30s} {obs:+6.2f}  [{lo:+6.2f}, {hi:+6.2f}]  p={p:.4f}  {wins}/6")
+
+
 if __name__ == "__main__":
-    {"prepare": prepare, "summary": summary, "controls": controls,
-     "controls-summary": controls_summary}[sys.argv[1]]()
+    {"prepare": prepare, "summary": summary, "controls": lambda: controls(sys.argv[2:] or ("comm", "socio")),
+     "controls-summary": controls_summary, "score": score, "combined": combined}[sys.argv[1]]()
