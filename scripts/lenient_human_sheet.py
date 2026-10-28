@@ -142,8 +142,11 @@ def score(path):
         h = human[name]
         hv = "tie" if h == "tie" else "greedy" if h == k["greedy_slot"] else "other"
         rows.append((k["condition"], hv, claude.get((k["task"], k["condition"], k["prompt_id"]))))
+    from lenient_judge_mistral import kappa
+
     print(f"{len(rows)} items rated; agreement with Claude "
-          f"{sum(h == c for _, h, c in rows) / len(rows):.3f}")
+          f"{sum(h == c for _, h, c in rows) / len(rows):.3f}, "
+          f"Cohen's kappa {kappa([h for _, h, _ in rows], [c for _, _, c in rows]):.3f}")
     for cond in CONDS:
         hs = Counter(h for c, h, _ in rows if c == cond)
         cs = Counter(x for c, _, x in rows if c == cond)

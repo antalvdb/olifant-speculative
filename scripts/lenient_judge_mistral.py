@@ -102,6 +102,15 @@ def summary(set_name):
     J.summary()
 
 
+def kappa(x, y):
+    """Cohen's kappa of two equally long label lists."""
+    n = len(x)
+    po = sum(a == b for a, b in zip(x, y)) / n
+    cx, cy = Counter(x), Counter(y)
+    pe = sum(cx[l] * cy[l] for l in set(x) | set(y)) / n / n
+    return (po - pe) / (1 - pe) if pe < 1 else 1.0
+
+
 def agree(set_name):
     """Per prompt and condition, the combined verdict (both orders) of each judge."""
     suffix = "" if set_name == "main" else "_" + set_name
@@ -117,7 +126,8 @@ def agree(set_name):
     m = combined(out_path(set_name))
     keys = sorted(set(c) & set(m))
     print(f"{len(keys)} prompt-condition items judged by both; "
-          f"agreement {sum(c[k] == m[k] for k in keys) / len(keys):.3f}")
+          f"agreement {sum(c[k] == m[k] for k in keys) / len(keys):.3f}, "
+          f"Cohen's kappa {kappa([c[k] for k in keys], [m[k] for k in keys]):.3f}")
     print("rows Claude, columns Mistral:")
     t = Counter((c[k], m[k]) for k in keys)
     labels = ["other", "tie", "greedy"]
