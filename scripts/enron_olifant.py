@@ -36,7 +36,9 @@ import enron_signatures as S  # noqa: E402
 import lenient_live as L  # noqa: E402
 
 OUT = L.STUDY / "enron_olifant.jsonl"
+NARROW = L.STUDY / "enron_olifant_narrow.jsonl"
 SCORES = L.STUDY / "enron_olifant_scores.jsonl"
+SCORES_X = L.STUDY / "enron_olifant_scores_extra.jsonl"
 WORK = L.STUDY / "enron_olifant"
 GENERAL_TEXT = Path.home() / "Experiments/WOPR/edufineweb/edufineweb_val_000000.txt"
 GENERAL_TOKENS = 55_000_000  # the size of the general corpus of Stoop and van den Bosch (2014), in tokens
@@ -46,6 +48,9 @@ SEEDS = [0, 1, 2, 3, 4]
 UNITS = ["socio", "corec", "comm"]
 MEMS = ["own", "other"] + [m for u in UNITS for m in
                            [u, f"own+{u}"] + [f"own+rnd-{u}-s{s}" for s in SEEDS]]
+NARROW_SIZES = ["20", "10"]  # closest correspondents only, as socio20/socio10 in enron_nexttoken
+NARROW_MEMS = [m for n in NARROW_SIZES for m in
+               [f"socio{n}", f"own+socio{n}"] + [f"own+rnd-socio{n}-s{s}" for s in SEEDS]]
 
 
 def windows(ids, pad=True):
@@ -187,19 +192,84 @@ def prepare():
             f.write(json.dumps(r) + "\n")
 
 
+def narrow_docs(a, df, data, tok):
+    """socio20/socio10 of enron_nexttoken (the 20 or 10 correspondents with the
+    most mail both ways, newest mail first, capped at the size of own), with
+    five random controls each from senders outside all correspondents."""
+    import pandas as pd
+
+    addr = f"{a}@enron.com"
+    cutoff = pd.Timestamp(data[a]["test"][0]["date"])
+    before = df[df["date"] < cutoff]
+    sent = Counter(x for to in before[before["from"] == addr]["to"] for x in to)
+    recv = Counter(before[before["to"].apply(lambda to: addr in to)]["from"])
+    ranked = sorted((x for x in sent if x != addr and sent[x] >= N.MIN_MAIL and recv[x] >= N.MIN_MAIL),
+                    key=lambda x: -min(sent[x], recv[x]))
+    bp = S.boilerplate(data[a]["history"])
+    own = [tok.encode(S.strip(m["body"], bp), add_special_tokens=False) for m in data[a]["history"]]
+    n_own = sum(map(len, own))
+    seen = {" ".join(m["body"].split()) for m in data[a]["history"] + data[a]["test"]}
+    docs = {}
+    for n in NARROW_SIZES:
+        cs = before[before["from"].isin(set(ranked[:int(n)]))].sort_values("date", ascending=False)
+        unit, n_unit = N.mail_docs(cs["body"], tok, n_own, set(seen))
+        docs[f"socio{n}"], docs[f"own+socio{n}"] = unit, own + unit
+        for s in SEEDS:
+            others = before[~before["from"].isin(set(ranked) | {addr})].sample(frac=1.0, random_state=s)
+            rnd, _ = N.mail_docs(others["body"], tok, n_unit, set(seen))
+            docs[f"own+rnd-socio{n}-s{s}"] = own + rnd
+        print(f"{a:16s} socio{n}: {n_unit} tokens (own {n_own})", flush=True)
+    return docs
+
+
+def narrow():
+    """Olifant versions of the socio20/socio10 memories (results in NARROW)."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(L.MODEL)
+    data = {r["author"]: r for r in map(json.loads, E.EMAILS.open())}
+    rows = {(r["author"], r["i"]): r for r in map(json.loads, N.PROPOSALS.open())}
+    targets = {(t["author"], t["i"]): t for t in map(json.loads, E.TARGETS.open()) if t["kind"] == "real"}
+    df = D.corpus()
+    out = []
+    for a in E.AUTHORS:
+        docs = narrow_docs(a, df, data, tok)
+        lines, index = test_positions(a, rows, targets)
+        test = WORK / f"{a}.test"
+        test.write_text("\n".join(lines) + "\n")
+        res = {}
+        for m in NARROW_MEMS:
+            train = WORK / f"{a}.{m}.train"
+            write_train(docs[m], train)
+            res[m] = classify(train, test, WORK / f"{a}.{m}.out")
+            train.unlink()
+            hit = sum(p == int(l.rsplit(",", 1)[1]) for (p, _), l in zip(res[m], lines))
+            print(f"  {a:16s} {m:22s} hit {100 * hit / len(lines):5.1f}", flush=True)
+        for i in range(E.N_TEST):
+            js = [k for k, (ii, _) in enumerate(index) if ii == i]
+            out.append({"author": a, "i": i, "olifant": {m: [list(res[m][k]) for k in js] for m in res}})
+    with NARROW.open("w", encoding="utf-8") as f:
+        for r in out:
+            f.write(json.dumps(r) + "\n")
+
+
 def proposals(min_depth=1):
     """Drafters as in enron_nexttoken: prompt lookup first, then the memory.
     oli:X is Olifant memory X when it matches at least min_depth context
     tokens; oli:X>gen backs off to the general Olifant (as Soothsayer), and
     gen is the general Olifant alone."""
     base = {(r["author"], r["i"]): r for r in map(json.loads, N.PROPOSALS.open())}
+    narrow = {}
+    if NARROW.exists():
+        narrow = {(r["author"], r["i"]): r["olifant"] for r in map(json.loads, NARROW.open())}
+    mems = MEMS + (NARROW_MEMS if narrow else [])
     for r in map(json.loads, OUT.open()):
         b = base[(r["author"], r["i"])]
-        pl, o = b["proposals"]["pld"], r["olifant"]
+        pl, o = b["proposals"]["pld"], {**r["olifant"], **narrow.get((r["author"], r["i"]), {})}
         b["olifant"] = o
         gen = [p for p, _ in o["general"]]
         b["proposals"]["pld+gen"] = [pl[j] if pl[j] is not None else gen[j] for j in range(len(pl))]
-        for m in MEMS:
+        for m in mems:
             mine = [p if d >= min_depth else None for p, d in o[m]]
             b["proposals"][f"pld+oli:{m}"] = [pl[j] if pl[j] is not None else mine[j] for j in range(len(pl))]
             b["proposals"][f"pld+oli:{m}>gen"] = [pl[j] if pl[j] is not None else
@@ -267,7 +337,8 @@ def summary(n_boot=10000):
         for u in UNITS:
             c = np.mean([hits[f"pld+oli:own+rnd-{u}-s{x}{s}"] for x in SEEDS], axis=0)
             sd = np.std([100 * hits[f"pld+oli:own+rnd-{u}-s{x}{s}"].sum() / nn.sum() for x in SEEDS])
-            print(f"  pld+oli:own+rnd-{u}{s:4s}  {100 * c.sum() / nn.sum():5.2f} (sd {sd:.2f})")
+            ks = np.mean([100 * saved[f"pld+oli:own+rnd-{u}-s{x}{s}"] / total_chars for x in SEEDS])
+            print(f"  pld+oli:own+rnd-{u}{s:4s}  {100 * c.sum() / nn.sum():5.2f} (sd {sd:.2f})  KS {ks:5.2f}")
     print(f"\nPaired bootstrap over {len(keys)} emails ({n_boot} resamples): A - B in hit-rate points, "
           "95% interval, p, authors with A > B")
 
@@ -285,6 +356,27 @@ def summary(n_boot=10000):
                  np.mean([hits[f"pld+oli:own+rnd-{u}-s{x}{s}"] for x in SEEDS], axis=0))
     comp("pld+oli:own", hits["pld+oli:own"], "pld+own (n-gram)", hits["pld+own"])
     comp("pld+oli:own+socio", hits["pld+oli:own+socio"], "pld+own+socio (n-gram)", hits["pld+own+socio"])
+    for s in ("", ">gen"):
+        comp(f"pld+oli:own{s}", hits[f"pld+oli:own{s}"], f"pld+oli:socio{s}", hits[f"pld+oli:socio{s}"])
+        comp(f"pld+oli:socio{s}", hits[f"pld+oli:socio{s}"], f"pld+oli:other{s}", hits[f"pld+oli:other{s}"])
+        comp(f"pld+oli:own+comm{s}", hits[f"pld+oli:own+comm{s}"], f"pld+oli:own+socio{s}",
+             hits[f"pld+oli:own+socio{s}"])
+    if "pld+oli:socio10" not in hits:
+        return
+    print("\nClosest correspondents only (socio20, socio10)")
+    for n in NARROW_SIZES:
+        for s in ("", ">gen"):
+            d = f"pld+oli:socio{n}{s}"
+            c = np.mean([hits[f"pld+oli:own+rnd-socio{n}-s{x}{s}"] for x in SEEDS], axis=0)
+            print(f"  {d:28s} {100 * hits[d].sum() / nn.sum():5.1f} cov {100 * cov[d]:5.1f}  "
+                  f"own+socio{n}{s} {100 * hits[f'pld+oli:own+socio{n}{s}'].sum() / nn.sum():5.2f}  "
+                  f"controls {100 * c.sum() / nn.sum():5.2f}")
+    for n in NARROW_SIZES:
+        for s in ("", ">gen"):
+            comp(f"pld+oli:own+socio{n}{s}", hits[f"pld+oli:own+socio{n}{s}"], f"controls{n}{s}",
+                 np.mean([hits[f"pld+oli:own+rnd-socio{n}-s{x}{s}"] for x in SEEDS], axis=0))
+            comp(f"pld+oli:socio{n}{s}", hits[f"pld+oli:socio{n}{s}"], f"pld+oli:socio{s}",
+                 hits[f"pld+oli:socio{s}"])
 
 
 VERIFIERS = ["base", "style", "lora", "lora60"]
@@ -292,21 +384,21 @@ RULES = ["ratio>=0.5", "ratio>=0.2", "typical"]
 COMBINED = ["pld+gen", "pld+oli:own", "pld+oli:own>gen", "pld+oli:own+socio>gen", "pld+oli:own+comm>gen"]
 
 
-def score():
+def score(keep=None, out=SCORES, verifiers=VERIFIERS):
     """One teacher-forced pass per verifier and email, storing the log-prob of
     every Olifant proposal (as enron_division.score)."""
     import torch
     from peft import PeftModel
 
     props = proposals()
-    keep = COMBINED + [f"pld+oli:own+rnd-{u}-s{s}>gen" for u in ("socio", "comm") for s in SEEDS]
+    keep = keep or COMBINED + [f"pld+oli:own+rnd-{u}-s{s}>gen" for u in ("socio", "comm") for s in SEEDS]
     style_prompt = {(t["author"], t["i"]): t["prompt"] for t in map(json.loads, E.TARGETS.open())
                     if t["kind"] == "style"}
     real_prompt = {(t["author"], t["i"]): t["prompt"] for t in map(json.loads, E.TARGETS.open())
                    if t["kind"] == "real"}
     done = set()
-    if SCORES.exists():
-        done = {(r["author"], r["i"], r["verifier"]) for r in map(json.loads, SCORES.open())}
+    if out.exists():
+        done = {(r["author"], r["i"], r["verifier"]) for r in map(json.loads, out.open())}
     ver = L.Verifier()
     base = ver.model
 
@@ -332,15 +424,16 @@ def score():
             prompt = style_prompt[(a, i)] if v == "style" else real_prompt[(a, i)]
             st = stats(model, prompt, r)
             ver.release()
-            with SCORES.open("a", encoding="utf-8") as f:
+            with out.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"author": a, "i": i, "verifier": v, "stats": st}) + "\n")
         print(f"  {a} {v} done", flush=True)
 
     for a in E.AUTHORS:
-        run(base, "base", a)
-        run(base, "style", a)
+        for v in ("base", "style"):
+            if v in verifiers:
+                run(base, v, a)
         for v, d in (("lora", "enron_lora"), ("lora60", "enron_lora60")):
-            if all((a, i, v) in done for (au, i) in props if au == a):
+            if v not in verifiers or all((a, i, v) in done for (au, i) in props if au == a):
                 continue
             model = PeftModel.from_pretrained(base, str(L.STUDY / d / a))
             model.eval()
@@ -358,6 +451,11 @@ def combined(n_boot=10000):
     st = defaultdict(dict)
     for r in map(json.loads, SCORES.open()):
         st[r["verifier"]][(r["author"], r["i"])] = r["stats"]
+    if SCORES_X.exists():  # log-probs of further proposals (score_extra), same positions
+        for r in map(json.loads, SCORES_X.open()):
+            for x, y in zip(st[r["verifier"]][(r["author"], r["i"])], r["stats"]):
+                x["lp"].update(y["lp"])
+    extra = ["pld+oli:other>gen"] if SCORES_X.exists() else []
     keys = sorted(k for k in props if props[k]["target"])
     nn = np.array([len(props[k]["target"]) for k in keys], dtype=float)
 
@@ -372,13 +470,17 @@ def combined(n_boot=10000):
                 out.append(sum(N.choose(s[j], p[j], rule) == y[j] for j in range(len(y))))
         return np.array(out, dtype=float)
 
+    def wins(a_, b_):
+        return sum(a_[[k[0] == au for k in keys]].sum() > b_[[k[0] == au for k in keys]].sum()
+                   for au in E.AUTHORS)
+
     for v in VERIFIERS:
         if len(st[v]) < len(keys):
             continue
         alone = hits(v, None, None)
         print(f"\n{v}: alone {100 * alone.sum() / nn.sum():.2f}")
         for rule in RULES:
-            h = {d: hits(v, d, rule) for d in COMBINED}
+            h = {d: hits(v, d, rule) for d in COMBINED + (extra if v == "base" else [])}
             for u in ("socio", "comm"):
                 h[f"ctl:{u}"] = np.mean([hits(v, f"pld+oli:own+rnd-{u}-s{s}>gen", rule) for s in SEEDS], axis=0)
             print(f"  {rule:11s} " + "  ".join(f"{d.replace('pld+', '')} {100 * x.sum() / nn.sum():.2f}"
@@ -387,9 +489,70 @@ def combined(n_boot=10000):
                            ("pld+oli:own+socio>gen", "ctl:socio"), ("pld+oli:own+comm>gen", "ctl:comm")):
                 bb = alone if b_ is None else h[b_]
                 d, lo, hi, p = boot(h[a_], bb, keys, nn, n_boot)
-                print(f"    {a_:24s} - {b_ or 'alone':16s} {d:+6.2f} [{lo:+6.2f}, {hi:+6.2f}] p={p:.4f}")
+                print(f"    {a_:24s} - {b_ or 'alone':16s} {d:+6.2f} [{lo:+6.2f}, {hi:+6.2f}] p={p:.4f}"
+                      f"  {wins(h[a_], bb)}/6")
+            if "pld+oli:other>gen" in h:
+                for a_, b_ in (("pld+oli:other>gen", None), ("pld+oli:own>gen", "pld+oli:other>gen")):
+                    bb = alone if b_ is None else h[b_]
+                    d, lo, hi, p = boot(h[a_], bb, keys, nn, n_boot)
+                    print(f"    {a_:24s} - {b_ or 'alone':16s} {d:+6.2f} [{lo:+6.2f}, {hi:+6.2f}] p={p:.4f}"
+                          f"  {wins(h[a_], bb)}/6")
+
+
+def score_extra():
+    """Log-probs of the colleague's Olifant memory under the plain model, for the
+    'is the combination gain personal' control (SCORES_X; merged in combined)."""
+    score(keep=["pld+oli:other>gen"], out=SCORES_X, verifiers=["base"])
+
+
+def keystrokes():
+    """Keystrokes saved (%) per author, as enron_nexttoken.keystrokes, with the
+    Olifant memories (with back-off to the general Olifant)."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(L.MODEL)
+    clen = {}
+
+    def chars(x):
+        if x not in clen:
+            clen[x] = len(tok.decode([x]))
+        return clen[x]
+
+    props = proposals()
+    st = defaultdict(dict)
+    for r in map(json.loads, SCORES.open()):
+        st[r["verifier"]][(r["author"], r["i"])] = r["stats"]
+    keys = sorted(k for k in props if props[k]["target"])
+    systems = [("prompt lookup", "pld", None, None), ("general", "pld+gen", None, None),
+               ("+ other memory", "pld+oli:other>gen", None, None),
+               ("+ socio memory", "pld+oli:socio>gen", None, None),
+               ("+ own memory", "pld+oli:own>gen", None, None)]
+    systems += [(v, None, v, None) for v in VERIFIERS]
+    systems += [(f"{v} + own a=0.5", "pld+oli:own>gen", v, "ratio>=0.5") for v in VERIFIERS]
+    print("Keystrokes saved (%), one next-token suggestion per position, one keystroke to accept; "
+          "accuracy (%) in brackets")
+    print(f"  {'system':22s} {'all':>12s}" + "".join(f"{a.split('.')[1][:10]:>13s}" for a in E.AUTHORS))
+    for name, d, v, rule in systems:
+        tot = defaultdict(lambda: [0, 0, 0, 0])  # saved, chars, hits, positions
+        for k in keys:
+            y = props[k]["target"]
+            for j, yy in enumerate(y):
+                if v is None:
+                    p = props[k]["proposals"][d][j]
+                elif d is None:
+                    p = st[v][k][j]["top3"][0]
+                else:
+                    p = N.choose(st[v][k][j], props[k]["proposals"][d][j], rule)
+                for g in (k[0], "all"):
+                    t = tot[g]
+                    t[0] += chars(yy) - 1 if p == yy else 0
+                    t[1] += chars(yy)
+                    t[2] += p == yy
+                    t[3] += 1
+        print(f"  {name:22s}" + "".join(f"{100 * tot[g][0] / tot[g][1]:6.1f} ({100 * tot[g][2] / tot[g][3]:4.1f})"
+                                        for g in ["all"] + E.AUTHORS))
 
 
 if __name__ == "__main__":
-    {"general": general, "prepare": prepare, "summary": summary, "score": score,
-     "combined": combined}[sys.argv[1]]()
+    {"general": general, "prepare": prepare, "narrow": narrow, "summary": summary, "score": score,
+     "score_extra": score_extra, "combined": combined, "keystrokes": keystrokes}[sys.argv[1]]()
