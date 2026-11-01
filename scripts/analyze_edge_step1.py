@@ -18,7 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TASKS = ["general_text", "legal", "rewrite", "correct_en", "correct_nl"]
+TASKS = ["general_text", "legal", "rewrite", "correct_en", "correct_en_plain", "correct_nl"]
 
 
 def main():

@@ -197,12 +197,13 @@ def main():
     ap.add_argument("--tasks", nargs="+", default=TASKS)
     ap.add_argument("--conditions", nargs="+", required=True)
     ap.add_argument("--label", default="local")
+    ap.add_argument("--refs", type=Path, default=REFS, help="prompt file (jsonl with task, prompt_id, user)")
     ap.add_argument("--guard", type=float, default=None, metavar="CPU",
                     help="wait for competing CPU below this before each prompt, and redo a prompt "
                          "if a server probe before or after it ran 1.3x slow")
     args = ap.parse_args()
 
-    rows = [json.loads(l) for l in REFS.open()]
+    rows = [json.loads(l) for l in args.refs.open()]
     prompts = [r for t in args.tasks for r in [x for x in rows if x["task"] == t][: args.n]]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / f"step1_{args.label}.jsonl"
