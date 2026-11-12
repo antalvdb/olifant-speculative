@@ -107,7 +107,10 @@ class _TiMBLServer:
         logger.info("timblserver ready on port %d.", self._port)
 
     def _connect(self) -> None:
-        self._sock = socket.create_connection(("localhost", self._port), timeout=10.0)
+        self._sock = getattr(self, "_ready_sock", None) or socket.create_connection(
+            ("localhost", self._port), timeout=10.0
+        )
+        self._ready_sock = None
         self._sock.settimeout(30.0)
         self._recv_buf = b""
         self._read_line()  # consume "Welcome to the Timbl server.\n"
@@ -138,8 +141,13 @@ class _TiMBLServer:
                     f"timblserver exited unexpectedly (rc={self._proc.returncode})."
                 )
             try:
-                with socket.create_connection(("localhost", self._port), timeout=1.0):
-                    return
+                # Keep this connection for _connect(): on Linux, timblserver
+                # aborts ("unable to create working client") when a client
+                # connects and closes at once.
+                self._ready_sock = socket.create_connection(
+                    ("localhost", self._port), timeout=1.0
+                )
+                return
             except (ConnectionRefusedError, OSError):
                 time.sleep(0.5)
         raise RuntimeError(
