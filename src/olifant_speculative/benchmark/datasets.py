@@ -23,7 +23,7 @@ def load_general_text_prompts(
     Each prompt is the first *prefix_words* words of a long passage.
     Passages with fewer than prefix_words + 10 words are skipped.
     """
-    ds = load_dataset("wikitext", "wikitext-103-raw-v1", split="test")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test")
     prompts: list[Prompt] = []
     for i, row in enumerate(ds):
         text = row["text"].strip()
