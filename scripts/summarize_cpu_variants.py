@@ -13,9 +13,13 @@ for n in names:
     agg = (sum(f(r, "n_tokens_generated") for r in v) / sum(f(r, "wall_time_seconds") for r in v)) / (
         sum(f(plain[r["prompt_id"]], "n_tokens_generated") for r in v)
         / sum(f(plain[r["prompt_id"]], "wall_time_seconds") for r in v))
+    dec = lambda r: f(r, "wall_time_seconds") - f(r, "prefill_seconds")
+    agg_dec = (sum(f(r, "n_tokens_generated") for r in v) / sum(dec(r) for r in v)) / (
+        sum(f(plain[r["prompt_id"]], "n_tokens_generated") for r in v)
+        / sum(dec(plain[r["prompt_id"]]) for r in v))
     prop, gen = sum(f(r, "n_proposed") for r in v), sum(f(r, "n_tokens_generated") for r in v)
     acc = sum(f(r, "acceptance_rate") * f(r, "n_proposed") for r in v)
-    print(f"  {n:14s} speedup {agg:.2f}x (median {st.median(sp):.2f}x) | faster {sum(s > 1 for s in sp)}/{len(sp)}"
+    print(f"  {n:14s} speedup {agg:.2f}x (median {st.median(sp):.2f}x) decode-only {agg_dec:.2f}x | faster {sum(s > 1 for s in sp)}/{len(sp)}"
           f" | accepted {acc / prop if prop else 0:.0%} of drafts, {acc / gen:.0%} of output"
           f" | draft time {sum(f(r, 'draft_seconds') for r in v) / sum(f(r, 'wall_time_seconds') for r in v):.1%}"
           f" | identical {sum(int(r['identical_to_plain']) for r in v)}/{len(v)}")
