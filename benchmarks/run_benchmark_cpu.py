@@ -42,6 +42,9 @@ TASK_MODEL = {
 }
 
 
+GPU_LAYERS = 0   # set by --gpu-layers; 0 = CPU only, -1 = all layers on the GPU
+
+
 def load_llm(path: str, threads: int, n_ctx: int = 1024):
     from llama_cpp import Llama
 
@@ -54,8 +57,8 @@ def load_llm(path: str, threads: int, n_ctx: int = 1024):
         n_batch=64,
         n_threads=threads,
         n_threads_batch=threads,
-        n_gpu_layers=0,      # CPU only
-        offload_kqv=False,   # keep the KV cache on the CPU too
+        n_gpu_layers=GPU_LAYERS,         # 0 = CPU only
+        offload_kqv=GPU_LAYERS != 0,     # on CPU, keep the KV cache there too
         logits_all=True,     # logits for every position of a k-token pass
         verbose=False,
     )
@@ -496,6 +499,8 @@ def main() -> None:
     ap.add_argument("--gguf", default=DEFAULT_GGUF)
     ap.add_argument("--tokenizer", default="mistralai/Mistral-7B-v0.1")
     ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--gpu-layers", type=int, default=0,
+                    help="layers of the big model on the GPU (0 = CPU only, -1 = all)")
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--tasks", nargs="+", default=["legal", "medical", "general_text"])
     ap.add_argument("--k", nargs="+", type=int, default=[3, 5, 8])
@@ -503,6 +508,8 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=100)
     ap.add_argument("--output", default="results/results_cpu_llamacpp.csv")
     args = ap.parse_args()
+    global GPU_LAYERS
+    GPU_LAYERS = args.gpu_layers
     {"width": cmd_width, "bench": cmd_bench, "variants": cmd_variants}[args.mode](args)
 
 
