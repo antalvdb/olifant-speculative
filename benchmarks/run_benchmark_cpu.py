@@ -67,7 +67,8 @@ class GatedOlifant:
     Talks to its own timblserver started with +vmd (and +vdb when the instance
     base stores distributions), so each prediction comes with the IGTree match
     depth (0..window) and optionally the probability of the predicted token.
-    A draft stops at the first token below `min_depth` or `min_prob`.
+    A draft stops at the first token below `min_depth`, `min_prob` or
+    `min_count` (training examples behind the predicted token).
     """
 
     def __init__(self, model_dir: str, tokenizer, with_prob: bool = False):
@@ -95,7 +96,7 @@ class GatedOlifant:
         self.sock.settimeout(60.0)
         self.buf = b""
         self._line()
-        self.min_depth, self.min_prob = 0, 0.0
+        self.min_depth, self.min_prob, self.min_count = 0, 0.0, 0
 
     def _line(self) -> str:
         while b"\n" not in self.buf:
@@ -112,26 +113,27 @@ class GatedOlifant:
         line = self._line()
         m = re.match(r"CATEGORY \{(.+?)\}", line)
         if not m:
-            return None, 0, 0.0
+            return None, 0, 0.0, 0.0
         label = m.group(1).strip()
         d = re.search(r"MATCH_DEPTH \{(\d+)\}", line)
         depth = int(d.group(1)) if d else 0
-        prob = 1.0
+        prob, top = 1.0, 0.0
         if self.with_prob:
             body = re.search(r"DISTRIBUTION \{ (.*?) \}", line)
             pairs = re.findall(r"(\S+) ([0-9.e+]+)(?:,|$)", body.group(1)) if body else []
             total = sum(float(w) for _, w in pairs)
             top = next((float(w) for t, w in pairs if t == label), 0.0)
             prob = top / total if total else 0.0
-        return label, depth, prob
+        return label, depth, prob, top
 
     def draft_ids(self, context_ids: list[int], k: int) -> list[int]:
         window = self.tok.convert_ids_to_tokens(context_ids[-self.window:])
         window = ["_"] * (self.window - len(window)) + window
         out: list[int] = []
         for _ in range(k):
-            label, depth, prob = self.predict(window)
-            if label is None or depth < self.min_depth or prob < self.min_prob:
+            label, depth, prob, count = self.predict(window)
+            if (label is None or depth < self.min_depth or prob < self.min_prob
+                    or count < self.min_count):
                 break
             tid = self.tok.convert_tokens_to_ids(label)
             if tid is None or tid == self.tok.unk_token_id:
@@ -271,6 +273,21 @@ class CPUDecoder:
         )
 
 
+def load_prompts(task: str, n: int, prompts_file: str | None):
+    """Benchmark prompts, from a JSON kit (offline) or the dataset loaders."""
+    if prompts_file:
+        import json
+        from collections import namedtuple
+        Prompt = namedtuple("Prompt", "id text task")
+        rows = [r for r in json.load(open(prompts_file)) if r["task"] == task][:n]
+        return [Prompt(r["id"], r["prompt"], task) for r in rows]
+    from olifant_speculative.benchmark.datasets import (
+        load_general_text_prompts, load_legal_prompts, load_medical_prompts,
+    )
+    return {"legal": load_legal_prompts, "medical": load_medical_prompts,
+            "general_text": load_general_text_prompts}[task](n=n)
+
+
 def cmd_width(args) -> None:
     """Cost of one verifier pass as a function of its width in tokens."""
     from transformers import AutoTokenizer
@@ -307,16 +324,7 @@ def cmd_width(args) -> None:
 
 def cmd_bench(args) -> None:
     from transformers import AutoTokenizer
-    from olifant_speculative.draft_models.olifant import OlifantDraftModel
-    from olifant_speculative.benchmark.datasets import (
-        load_general_text_prompts, load_legal_prompts, load_medical_prompts,
-    )
 
-    loaders = {
-        "legal": load_legal_prompts,
-        "medical": load_medical_prompts,
-        "general_text": load_general_text_prompts,
-    }
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
     llm = load_llm(args.gguf, args.threads)
     out = Path(args.output)
@@ -340,8 +348,8 @@ def cmd_bench(args) -> None:
         writer.writeheader()
 
     for task in args.tasks:
-        prompts = loaders[task](n=args.n_prompts)
-        draft = OlifantDraftModel(model_name=TASK_MODEL[task])
+        prompts = load_prompts(task, args.n_prompts, args.prompts_file)
+        draft = GatedOlifant(TASK_MODEL[task], tok)   # no gate set: plain top-1 drafting
         draft.draft_ids(tok.encode("The first query loads the model"), 1)  # load ibase
         spec = CPUDecoder(llm, tok, draft)
         plain = CPUDecoder(llm, tok, None)
@@ -388,35 +396,33 @@ def cmd_bench(args) -> None:
 def cmd_variants(args) -> None:
     """Decoder variants on one task, interleaved per prompt.
 
-    A variant is  mode:k[:dN][:pX][:dist]  e.g. lazy:3, merged:5:d4, merged:5:p0.8
-    (d = minimum IGTree match depth, p = minimum probability; p needs the
+    A variant is  mode:k[:dN][:pX][:cN]  e.g. lazy:3, merged:5:d4, merged:5:p0.8:c5
+    (d = minimum IGTree match depth, p = minimum probability, c = minimum
+    number of training examples behind the predicted token; p and c need the
     instance base with distributions, given by --dist-model).
     """
     from transformers import AutoTokenizer
-    from olifant_speculative.benchmark.datasets import (
-        load_general_text_prompts, load_legal_prompts, load_medical_prompts,
-    )
 
-    loaders = {"legal": load_legal_prompts, "medical": load_medical_prompts,
-               "general_text": load_general_text_prompts}
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
     llm = load_llm(args.gguf, args.threads)
     task = args.tasks[0]
-    prompts = loaders[task](n=args.n_prompts)
+    prompts = load_prompts(task, args.n_prompts, args.prompts_file)
 
     specs = []
     for v in args.variants:
         parts = v.split(":")
-        spec = dict(name=v, mode=parts[0], k=int(parts[1]), depth=0, prob=0.0)
+        spec = dict(name=v, mode=parts[0], k=int(parts[1]), depth=0, prob=0.0, count=0)
         for extra in parts[2:]:
             if extra[0] == "d":
                 spec["depth"] = int(extra[1:])
             elif extra[0] == "p":
                 spec["prob"] = float(extra[1:])
+            elif extra[0] == "c":
+                spec["count"] = int(extra[1:])
         specs.append(spec)
     depth_draft = GatedOlifant(args.model or TASK_MODEL[task], tok)
     prob_draft = None
-    if any(sp["prob"] > 0 for sp in specs):
+    if any(sp["prob"] > 0 or sp["count"] > 0 for sp in specs):
         prob_draft = GatedOlifant(args.dist_model, tok, with_prob=True)
     for d in (depth_draft, prob_draft):
         if d is not None:
@@ -428,7 +434,7 @@ def cmd_variants(args) -> None:
     if out.exists():
         with open(out, newline="") as fh:
             done = {(r["prompt_id"], r["variant"]) for r in csv.DictReader(fh)}
-    fields = ["variant", "mode", "k", "min_depth", "min_prob", "task", "prompt_id",
+    fields = ["variant", "mode", "k", "min_depth", "min_prob", "min_count", "task", "prompt_id",
               "tokens_per_second", "acceptance_rate", "n_tokens_generated", "n_steps",
               "n_draft_passes", "n_proposed", "wall_time_seconds", "prefill_seconds",
               "draft_seconds", "identical_to_plain", "first_diff", "first_diff_margin",
@@ -445,10 +451,10 @@ def cmd_variants(args) -> None:
             continue
         ts = time.time()
         ref = plain.generate(p.text, args.max_tokens, 0)
-        rows = [("plain", dict(mode="plain", k=0, depth=0, prob=0.0), ref, ts)]
+        rows = [("plain", dict(mode="plain", k=0, depth=0, prob=0.0, count=0), ref, ts)]
         for sp in specs:
-            draft = prob_draft if sp["prob"] > 0 else depth_draft
-            draft.min_depth, draft.min_prob = sp["depth"], sp["prob"]
+            draft = prob_draft if sp["prob"] > 0 or sp["count"] > 0 else depth_draft
+            draft.min_depth, draft.min_prob, draft.min_count = sp["depth"], sp["prob"], sp["count"]
             dec = CPUDecoder(llm, tok, draft)
             ts = time.time()
             gen = dec.generate_merged if sp["mode"] == "merged" else dec.generate
@@ -461,7 +467,7 @@ def cmd_variants(args) -> None:
                 dmargin = ref["margins"][diff] if diff != "" and diff < len(ref["margins"]) else ""
             writer.writerow(dict(
                 variant=name, mode=sp["mode"], k=sp["k"], min_depth=sp["depth"],
-                min_prob=sp["prob"], task=task, prompt_id=p.id,
+                min_prob=sp["prob"], min_count=sp["count"], task=task, prompt_id=p.id,
                 tokens_per_second=r["n_gen"] / r["wall"],
                 acceptance_rate=r["n_acc"] / r["n_prop"] if r["n_prop"] else 0.0,
                 n_tokens_generated=r["n_gen"], n_steps=r["n_steps"],
@@ -481,6 +487,8 @@ def cmd_variants(args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["width", "bench", "variants"])
+    ap.add_argument("--prompts-file", default=None,
+                    help="JSON kit with prompts (snellius/benchmark_prompts.json); avoids dataset downloads")
     ap.add_argument("--variants", nargs="+", default=["lazy:3", "merged:3"])
     ap.add_argument("--model", default=None, help="Olifant model dir (default: by task)")
     ap.add_argument("--dist-model", default="models/olifant-eurlex",
