@@ -9,8 +9,11 @@ hardware.
 Code and data for the paper:
 
 > Antal van den Bosch. 2026. **Towards Green Text Generation: Memory-Based
-> Speculative Decoding.** In *Proceedings of the International Natural Language
-> Generation Conference (INLG 2026)*. To appear.
+> Speculative Decoding.** In *Proceedings of the 19th International Natural
+> Language Generation Conference: Long Papers*, pages 472–482. Association for
+> Computational Linguistics.
+> [PDF](https://2026.inlgmeeting.org/static/proceedings/long/watermarked_pdfs/25.pdf),
+> [arXiv:2611.16714](https://arxiv.org/abs/2611.16714).
 
 Headline results: a domain-matched Olifant draft model reaches 38.1% acceptance
 on EU legal text, giving 2.43× throughput and 2.51× lower energy per token
@@ -153,10 +156,15 @@ CC BY-SA, PubMed and LexGLUE per their distributions).
 @inproceedings{vandenbosch2026green,
   author    = {van den Bosch, Antal},
   title     = {Towards Green Text Generation: Memory-Based Speculative Decoding},
-  booktitle = {Proceedings of the International Natural Language Generation
-               Conference (INLG 2026)},
+  booktitle = {Proceedings of the 19th International Natural Language Generation
+               Conference: Long Papers},
   year      = {2026},
-  note      = {To appear}
+  month     = oct,
+  pages     = {472--482},
+  publisher = {Association for Computational Linguistics},
+  url       = {https://2026.inlgmeeting.org/static/proceedings/long/watermarked_pdfs/25.pdf},
+  eprint    = {2611.16714},
+  archivePrefix = {arXiv}
 }
 ```
 
