@@ -127,7 +127,9 @@ class GatedOlifant:
             total = sum(float(w) for _, w in pairs)
             top = next((float(w) for t, w in pairs if t == label), 0.0)
             prob = top / total if total else 0.0
-        return label, depth, prob, top
+        # timblserver writes every backslash in a class label twice; undo
+        # that so the label is the tokenizer's own token again.
+        return label.replace("\\\\", "\\"), depth, prob, top
 
     def draft_ids(self, context_ids: list[int], k: int) -> list[int]:
         window = self.tok.convert_ids_to_tokens(context_ids[-self.window:])

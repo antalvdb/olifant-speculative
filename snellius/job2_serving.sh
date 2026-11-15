@@ -16,19 +16,20 @@ OUT=results/snellius-$SLURM_JOB_ID
 mkdir -p $OUT logs
 SERVER=llama.cpp/build/bin/llama-server
 CORES=$(lscpu -p=core,socket | grep -v '#' | sort -u | wc -l)
+T=${THREADS:-$CORES}      # threads for llama-server; THREADS=48 sbatch ... overrides
 
 run_config() {   # $1 = parallel slots
   local np=$1 port=$((8100 + $1))
-  $SERVER -m "$GGUF" -ngl 0 -t $CORES -tb $CORES -c $((1024 * np)) --parallel $np \
+  $SERVER -m "$GGUF" -ngl 0 -t $T -tb $T -c $((1024 * np)) --parallel $np \
       --host 127.0.0.1 --port $port --no-webui > $OUT/server_np$np.log 2>&1 &
   local pid=$!
   for i in $(seq 1 150); do curl -sf http://127.0.0.1:$port/health > /dev/null && break; sleep 2; done
   venv/bin/python benchmarks/run_llamacpp_concurrency.py --url http://127.0.0.1:$port \
-      --concurrency $np --requests $((np < 8 ? 32 : 4 * np)) --label "np=$np threads=$CORES" \
+      --concurrency $np --requests $((np < 8 ? 32 : 4 * np)) --label "np=$np threads=$T" \
       --prompts snellius/benchmark_prompts.json --task legal >> $OUT/serving.jsonl
   kill $pid; wait $pid 2>/dev/null
 }
-export -f run_config; export OUT SERVER GGUF CORES
+export -f run_config; export OUT SERVER GGUF CORES T
 for np in 1 2 4 8 16 32 64; do
   srun --ntasks=1 --cpus-per-task=$SLURM_CPUS_ON_NODE --exclusive bash -c "run_config $np"
 done

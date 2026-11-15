@@ -23,18 +23,22 @@ CORES=$(lscpu -p=core,socket | grep -v '#' | sort -u | wc -l)
 for t in 8 16 32 48 96 $CORES; do
   [ $t -le $CORES ] && $PY $B width --gguf "$GGUF" --threads $t --reps 20 2>/dev/null >> $OUT/width.txt
 done
-# pick the thread count with the fastest single-token pass
-T=$(awk '/^threads=/ {split($1,a,"="); t=a[2]} /^width +1:/ {print $3, t}' $OUT/width.txt | sort -n | head -1 | cut -d" " -f2)
+# pick the thread count with the fastest 5-token pass (the single-token pass
+# stops improving at 16 threads, wide passes keep getting cheaper); THREADS=n overrides
+T=${THREADS:-$(awk '/^threads=/ {split($1,a,"="); t=a[2]} /^width +5:/ {print $3, t}' $OUT/width.txt | sort -n | head -1 | cut -d" " -f2)}
 echo "benchmark threads: $T" | tee $OUT/threads.txt
 
+if [ -z "${ONLY_VARIANTS:-}" ]; then
 # 1b. published method, three domains (plain against 3, 5, 8 draft tokens)
 $PY $B bench --gguf "$GGUF" --threads $T --prompts-file $KIT --n-prompts 100 \
   --tasks legal medical general_text --output $OUT/main.csv
 $PY scripts/summarize_cpu_bench.py $OUT/main.csv | tee $OUT/main_summary.txt
 
+fi
+
 # 1c. best variants so far: probability gate and leaner loop, legal text
 $PY $B variants --gguf "$GGUF" --threads $T --prompts-file $KIT --n-prompts 100 --tasks legal \
   --dist-model models/olifant-eurlex \
-  --variants lazy:3 lazy:5 lazy:5:p0.8 merged:5:p0.8 merged:8:p0.8 merged:5:p0.5 \
-  --output $OUT/variants_legal.csv
-$PY scripts/summarize_cpu_variants.py $OUT/variants_legal.csv | tee $OUT/variants_summary.txt
+  --variants lazy:3 lazy:5 lazy:5:p0.8 merged:5:p0.8 merged:5:p0.8:c3 merged:8:p0.8 merged:8 \
+  --output $OUT/variants_legal_t$T.csv
+$PY scripts/summarize_cpu_variants.py $OUT/variants_legal_t$T.csv | tee $OUT/variants_summary_t$T.txt
