@@ -24,7 +24,9 @@ for t in 8 16 32 48 96 $CORES; do
   [ $t -le $CORES ] && $PY $B width --gguf "$GGUF" --threads $t --reps 20 2>/dev/null >> $OUT/width.txt
 done
 # pick the thread count with the fastest 5-token pass (the single-token pass
-# stops improving at 16 threads, wide passes keep getting cheaper); THREADS=n overrides
+# stops improving at 16 threads, wide passes keep getting cheaper).
+# Override: sbatch --export=ALL,THREADS=96,ONLY_VARIANTS=1 snellius/job1_cpu_bench.sh
+# (on Snellius a plain 'THREADS=96 sbatch ...' does not reach the job)
 T=${THREADS:-$(awk '/^threads=/ {split($1,a,"="); t=a[2]} /^width +5:/ {print $3, t}' $OUT/width.txt | sort -n | head -1 | cut -d" " -f2)}
 echo "benchmark threads: $T" | tee $OUT/threads.txt
 

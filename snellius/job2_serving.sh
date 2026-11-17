@@ -16,7 +16,9 @@ OUT=results/snellius-$SLURM_JOB_ID
 mkdir -p $OUT logs
 SERVER=llama.cpp/build/bin/llama-server
 CORES=$(lscpu -p=core,socket | grep -v '#' | sort -u | wc -l)
-T=${THREADS:-$CORES}      # threads for llama-server; THREADS=48 sbatch ... overrides
+# threads for llama-server; override with: sbatch --export=ALL,THREADS=96 snellius/job2_serving.sh
+# (on Snellius a plain 'THREADS=96 sbatch ...' does not reach the job)
+T=${THREADS:-$CORES}
 
 run_config() {   # $1 = parallel slots
   local np=$1 port=$((8100 + $1))
