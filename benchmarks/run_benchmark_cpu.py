@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import glob
 import os
 import sys
@@ -448,6 +449,8 @@ def cmd_variants(args) -> None:
     writer = csv.DictWriter(fh, fieldnames=fields)
     if not done:
         writer.writeheader()
+    # generated texts, one JSON line per generation, for comparing outputs afterwards
+    texts = open(out.with_suffix(".texts.jsonl"), "a")
     plain = CPUDecoder(llm, tok, None)
     plain.generate(prompts[0].text, 20)  # warm-up
     names = ["plain"] + [sp["name"] for sp in specs]
@@ -481,9 +484,13 @@ def cmd_variants(args) -> None:
                 draft_seconds=r["draft_time"], identical_to_plain=same, first_diff=diff,
                 first_diff_margin=dmargin, threads=args.threads, timestamp=ts,
             ))
+            texts.write(json.dumps(dict(variant=name, prompt_id=p.id, first_diff=diff,
+                                        text=tok.decode(r["ids"]))) + "\n")
         fh.flush()
+        texts.flush()
         print(f"{task} {i + 1}/{len(prompts)} {p.id}", flush=True)
     fh.close()
+    texts.close()
     for d in (depth_draft, prob_draft):
         if d is not None:
             d.close()
