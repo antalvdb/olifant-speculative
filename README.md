@@ -15,6 +15,12 @@ Code and data for the paper:
 > [PDF](https://2026.inlgmeeting.org/static/proceedings/long/watermarked_pdfs/25.pdf),
 > [arXiv:2611.16714](https://arxiv.org/abs/2611.16714).
 
+The follow-up study on session memory, where the text generated so far serves
+as draft model, is:
+
+> Antal van den Bosch. 2026. **Text Speeding Itself Up: Recency and Restraint
+> in Session-Local Drafting.** [arXiv:2611.19455](https://arxiv.org/abs/2611.19455).
+
 Headline results: a domain-matched Olifant draft model reaches 38.1% acceptance
 on EU legal text, giving 2.43× throughput and 2.51× lower energy per token
 than plain decoding (uncached verifier). Against a KV-cached verifier, where a
@@ -165,6 +171,15 @@ CC BY-SA, PubMed and LexGLUE per their distributions).
   url       = {https://2026.inlgmeeting.org/static/proceedings/long/watermarked_pdfs/25.pdf},
   eprint    = {2611.16714},
   archivePrefix = {arXiv}
+}
+
+@misc{vandenbosch2026session,
+  author    = {van den Bosch, Antal},
+  title     = {Text Speeding Itself Up: Recency and Restraint in Session-Local Drafting},
+  year      = {2026},
+  eprint    = {2611.19455},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.CL}
 }
 ```
 
