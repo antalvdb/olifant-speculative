@@ -1,0 +1,3 @@
+100 prompts; plain median 16.1 tok/s
+  merged:5:p0.8  speedup 1.25x (median 1.26x) decode-only 1.30x | faster 98/100 | accepted 83% of drafts, 33% of output | draft time 1.4% | identical 42/100
+  merged:5:p0.8:c3 speedup 1.26x (median 1.27x) decode-only 1.32x | faster 99/100 | accepted 88% of drafts, 33% of output | draft time 1.4% | identical 40/100

@@ -1,0 +1,2 @@
+{"total_concurrency": 256, "servers": 8, "output_tokens": 102400, "longest_wall_seconds": 185.52, "summed_output_tokens_per_second": 551.96, "per_server_tok_s": [69.22, 69.23, 69.38, 69.42, 69.58, 68.99, 69.61, 69.63]}
+{"total_concurrency": 512, "servers": 8, "output_tokens": 204800, "longest_wall_seconds": 373.57, "summed_output_tokens_per_second": 548.22, "per_server_tok_s": [68.53, 71.25, 71.49, 71.08, 70.15, 71.34, 71.2, 71.17]}

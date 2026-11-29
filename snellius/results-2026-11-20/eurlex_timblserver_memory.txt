@@ -1,0 +1,2 @@
+models/olifant-eurlex (+D, 434 MB): load+query 23 s, VmHWM 3805316 kB
+models/olifant-eurlex-nodist (144 MB): load+query 7 s, VmHWM 661128 kB

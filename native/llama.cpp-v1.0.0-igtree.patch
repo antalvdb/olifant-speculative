@@ -1,0 +1,768 @@
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index e38485c..30b48c3 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -95,6 +95,7 @@ add_library(${TARGET}
+     llguidance.cpp
+     log.cpp
+     log.h
++    igtree.h
+     ngram-cache.cpp
+     ngram-cache.h
+     ngram-map.cpp
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 6bf9355..fdf92ff 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4323,6 +4323,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
++    add_opt(common_arg(
++        {"--spec-igtree-model"}, "FNAME",
++        "IGTree file (GGUF) for lookup-based speculative decoding; also enables --spec-type igtree (default: unused)",
++        [](common_params & params, const std::string & value) {
++            params.speculative.igtree.model = value;
++            params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_IGTREE);
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_IGTREE_MODEL"));
++    add_opt(common_arg(
++        {"--spec-igtree-n-max"}, "N",
++        string_format("maximum number of tokens to draft from the IGTree (default: %d)", params.speculative.igtree.n_max),
++        [](common_params & params, int value) {
++            if (value < 0 || value > 1024) {
++                throw std::invalid_argument("igtree n-max must be between 0 and 1024 inclusive");
++            }
++            params.speculative.igtree.n_max = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--spec-igtree-p-min"}, "P",
++        string_format("stop an IGTree draft below this probability of the predicted token (default: %.2f)", (double) params.speculative.igtree.p_min),
++        [](common_params & params, const std::string & value) {
++            const float p = std::stof(value);
++            if (p < 0.0f || p > 1.0f) {
++                throw std::invalid_argument("igtree p-min must be between 0 and 1 inclusive");
++            }
++            params.speculative.igtree.p_min = p;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--spec-igtree-min-count"}, "N",
++        string_format("stop an IGTree draft when fewer than N training examples support the predicted token (default: %d)", params.speculative.igtree.min_count),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("igtree min-count must not be negative");
++            }
++            params.speculative.igtree.min_count = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+     add_opt(common_arg(
+         {"--spec-ngram-mod-n-min"}, "N",
+         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
+diff --git a/common/common.h b/common/common.h
+index 6043ab3..66aa8b5 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -185,6 +185,7 @@ enum common_speculative_type {
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
+     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
++    COMMON_SPECULATIVE_TYPE_IGTREE,        // lookup in a static IGTree (decision tree over the last tokens)
+     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
+ };
+ 
+@@ -388,6 +389,14 @@ struct common_params_speculative_ngram_cache {
+     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
+ };
+ 
++struct common_params_speculative_igtree {
++    std::string model; // path of the IGTree GGUF file
++
++    int32_t n_max     = 5;    // maximum number of tokens to draft
++    float   p_min     = 0.8f; // stop drafting below this probability of the predicted token
++    int32_t min_count = 2;    // stop drafting when fewer training examples support the predicted token
++};
++
+ struct common_params_speculative {
+     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+ 
+@@ -404,6 +413,8 @@ struct common_params_speculative {
+ 
+     common_params_speculative_ngram_cache ngram_cache;
+ 
++    common_params_speculative_igtree igtree;
++
+     bool has_dft() const {
+         return !draft.mparams.empty();
+     }
+diff --git a/common/igtree.h b/common/igtree.h
+new file mode 100644
+index 0000000..0ef9424
+--- /dev/null
++++ b/common/igtree.h
+@@ -0,0 +1,288 @@
++// Reader for an Olifant IGTree stored as GGUF (written by ibase_to_gguf.py of the Olifant project).
++//
++// Header-only, no dependencies beyond the C++17 standard library. The file is
++// mapped read-only (read into memory on Windows); one common_igtree can be
++// shared by any number of threads.
++//
++//   common_igtree tree;
++//   std::string err;
++//   if (!tree.load("olifant-eurlex.gguf", err)) { ... }
++//   int32_t window[4] = {...};            // oldest token first; pad with tree.pad_token()
++//   common_igtree::prediction p = tree.predict(window);
++//   if (p.token >= 0 && p.prob() >= 0.8 && p.count >= 3) { ... }
++
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#include <fstream>
++#else
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++class common_igtree {
++  public:
++    struct prediction {
++        int32_t  token = -1;  // predicted next token, -1 if none
++        uint32_t count = 0;   // training examples behind the predicted token (0 without counts)
++        uint32_t total = 0;   // training examples at the matched node (0 without counts)
++        uint32_t depth = 0;   // number of context tokens matched, 0 .. window_size
++        double prob() const { return total ? double(count) / double(total) : 0.0; }
++    };
++
++    common_igtree() = default;
++    common_igtree(const common_igtree &) = delete;
++    common_igtree & operator=(const common_igtree &) = delete;
++    ~common_igtree() { unload(); }
++
++    bool load(const std::string & path, std::string & err) {
++        unload();
++#ifdef _WIN32
++        std::ifstream f(path, std::ios::binary | std::ios::ate);
++        if (!f) { err = "cannot open " + path; return false; }
++        buf_.resize(size_t(f.tellg()));
++        f.seekg(0);
++        if (!f.read(reinterpret_cast<char *>(buf_.data()), std::streamsize(buf_.size()))) { err = "cannot read " + path; return false; }
++        map_ = buf_.data();
++        size_ = buf_.size();
++#else
++        int fd = ::open(path.c_str(), O_RDONLY);
++        if (fd < 0) { err = "cannot open " + path; return false; }
++        struct stat st;
++        if (::fstat(fd, &st) != 0) { ::close(fd); err = "cannot stat " + path; return false; }
++        size_ = size_t(st.st_size);
++        void * p = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
++        ::close(fd);
++        if (p == MAP_FAILED) { map_ = nullptr; err = "cannot map " + path; return false; }
++        map_ = static_cast<const uint8_t *>(p);
++#endif
++        if (!parse(err)) { unload(); return false; }
++        return true;
++    }
++
++    // `window` holds window_size() token IDs, oldest first.
++    prediction predict(const int32_t * window) const {
++        uint32_t node = 0;
++        uint32_t depth = 0;
++        for (; depth < window_; depth++) {
++            const int32_t tok = window[order_[depth]];
++            uint32_t lo = child_offset_[node];
++            uint32_t hi = child_offset_[node + 1];
++            bool found = false;
++            while (lo < hi) {
++                const uint32_t mid = lo + (hi - lo) / 2;
++                const int32_t  t   = edge_token_[mid];
++                if (t < tok) {
++                    lo = mid + 1;
++                } else if (t > tok) {
++                    hi = mid;
++                } else {
++                    node = mid;
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) {
++                break;
++            }
++        }
++        prediction r;
++        r.token = default_token_[node];
++        r.depth = depth;
++        if (has_counts_) {
++            r.count = default_count_[node];
++            r.total = total_count_[node];
++        }
++        return r;
++    }
++
++    uint32_t window_size() const { return window_; }
++    uint32_t vocab_size() const { return vocab_size_; }
++    uint64_t node_count() const { return n_nodes_; }
++    int32_t  pad_token() const { return pad_token_; }
++    bool     has_counts() const { return has_counts_; }
++    // hash of the vocabulary the tree was built for: fold every token string,
++    // in ID order, with vocab_hash_add(), starting from vocab_hash_init()
++    uint64_t vocab_hash() const { return vocab_hash_; }
++    static uint64_t vocab_hash_init() { return 0xcbf29ce484222325ull; }
++    static uint64_t vocab_hash_add(uint64_t h, const char * text) {   // FNV-1a, 64 bits
++        for (const char * c = text; *c; c++) { h = (h ^ uint8_t(*c)) * 0x100000001b3ull; }
++        return (h ^ uint8_t('\n')) * 0x100000001b3ull;
++    }
++    const std::string & name() const { return name_; }
++
++  private:
++    const uint8_t * map_ = nullptr;
++    size_t size_ = 0;
++
++    uint32_t window_ = 0, vocab_size_ = 0;
++    uint64_t n_nodes_ = 0;
++    int32_t  pad_token_ = -1;
++    bool     has_counts_ = false;
++    uint64_t vocab_hash_ = 0;
++    std::string name_;
++#ifdef _WIN32
++    std::vector<uint8_t> buf_;
++#endif
++    std::vector<uint32_t> order_;
++
++    const int32_t *  edge_token_ = nullptr;
++    const int32_t *  default_token_ = nullptr;
++    const uint32_t * child_offset_ = nullptr;
++    const uint32_t * default_count_ = nullptr;
++    const uint32_t * total_count_ = nullptr;
++
++    void unload() {
++#ifdef _WIN32
++        buf_.clear();
++#else
++        if (map_) {
++            ::munmap(const_cast<uint8_t *>(map_), size_);
++        }
++#endif
++        map_ = nullptr;
++        size_ = 0;
++        edge_token_ = default_token_ = nullptr;
++        child_offset_ = default_count_ = total_count_ = nullptr;
++    }
++
++    // Minimal GGUF v3 parser: only what the converter writes.
++    struct cursor {
++        const uint8_t * p;
++        const uint8_t * end;
++        bool ok = true;
++        template <typename T> T get() {
++            T v{};
++            if (size_t(end - p) < sizeof(T)) { ok = false; return v; }
++            std::memcpy(&v, p, sizeof(T));
++            p += sizeof(T);
++            return v;
++        }
++        std::string str() {
++            const uint64_t n = get<uint64_t>();
++            if (!ok || uint64_t(end - p) < n) { ok = false; return {}; }
++            std::string s(reinterpret_cast<const char *>(p), size_t(n));
++            p += n;
++            return s;
++        }
++    };
++
++    static size_t scalar_size(uint32_t type) {
++        switch (type) {
++            case 0: case 1: case 7: return 1;      // uint8, int8, bool
++            case 2: case 3: return 2;              // uint16, int16
++            case 4: case 5: case 6: return 4;      // uint32, int32, float32
++            case 10: case 11: case 12: return 8;   // uint64, int64, float64
++            default: return 0;
++        }
++    }
++
++    bool parse(std::string & err) {
++        cursor c{map_, map_ + size_};
++        if (size_ < 24 || std::memcmp(map_, "GGUF", 4) != 0) { err = "not a GGUF file"; return false; }
++        c.p += 4;
++        const uint32_t version = c.get<uint32_t>();
++        const uint64_t n_tensors = c.get<uint64_t>();
++        const uint64_t n_kv = c.get<uint64_t>();
++        if (version < 2) { err = "unsupported GGUF version"; return false; }
++
++        uint32_t alignment = 32;
++        std::string arch;
++        for (uint64_t i = 0; i < n_kv && c.ok; i++) {
++            const std::string key = c.str();
++            const uint32_t type = c.get<uint32_t>();
++            if (type == 8) {                               // string
++                const std::string v = c.str();
++                if (key == "general.architecture") arch = v;
++                else if (key == "general.name") name_ = v;
++            } else if (type == 9) {                        // array
++                const uint32_t et = c.get<uint32_t>();
++                const uint64_t n = c.get<uint64_t>();
++                if (et == 8) {
++                    for (uint64_t j = 0; j < n && c.ok; j++) c.str();
++                } else if (key == "igtree.feature_order" && et == 5) {
++                    for (uint64_t j = 0; j < n && c.ok; j++) order_.push_back(uint32_t(c.get<int32_t>()));
++                } else {
++                    const size_t sz = scalar_size(et);
++                    if (!sz || uint64_t(c.end - c.p) < n * sz) { c.ok = false; break; }
++                    c.p += n * sz;
++                }
++            } else {
++                const size_t sz = scalar_size(type);
++                if (!sz || size_t(c.end - c.p) < sz) { c.ok = false; break; }
++                uint64_t v = 0;
++                std::memcpy(&v, c.p, sz);
++                c.p += sz;
++                if (key == "general.alignment") alignment = uint32_t(v);
++                else if (key == "igtree.window_size") window_ = uint32_t(v);
++                else if (key == "igtree.vocab_size") vocab_size_ = uint32_t(v);
++                else if (key == "igtree.node_count") n_nodes_ = v;
++                else if (key == "igtree.vocab_hash") vocab_hash_ = v;
++                else if (key == "igtree.pad_token_id") pad_token_ = int32_t(uint32_t(v));
++                else if (key == "igtree.has_counts") has_counts_ = v != 0;
++            }
++        }
++        if (!c.ok) { err = "truncated GGUF metadata"; return false; }
++        if (arch != "olifant-igtree") { err = "not an Olifant IGTree file (architecture '" + arch + "')"; return false; }
++        if (alignment == 0 || window_ == 0 || order_.size() != window_ || n_nodes_ == 0) {
++            err = "incomplete IGTree metadata";
++            return false;
++        }
++        for (uint32_t o : order_) {
++            if (o >= window_) { err = "invalid feature order"; return false; }
++        }
++
++        struct tensor_info { std::string name; uint64_t n; uint64_t offset; };
++        std::vector<tensor_info> infos;
++        for (uint64_t i = 0; i < n_tensors && c.ok; i++) {
++            tensor_info t;
++            t.name = c.str();
++            const uint32_t n_dims = c.get<uint32_t>();
++            t.n = 1;
++            for (uint32_t d = 0; d < n_dims && c.ok; d++) t.n *= c.get<uint64_t>();
++            const uint32_t type = c.get<uint32_t>();
++            t.offset = c.get<uint64_t>();
++            if (type != 26) { err = "tensor " + t.name + " is not int32"; return false; }
++            infos.push_back(std::move(t));
++        }
++        if (!c.ok) { err = "truncated GGUF tensor table"; return false; }
++        const size_t header = size_t(c.p - map_);
++        const size_t data = header + (alignment - header % alignment) % alignment;
++
++        auto find = [&](const char * name, uint64_t n, const void *& out) {
++            for (const auto & t : infos) {
++                if (t.name == name) {
++                    if (t.n != n || data + t.offset + n * 4 > size_) return false;
++                    out = map_ + data + t.offset;
++                    return true;
++                }
++            }
++            return false;
++        };
++        const void * p = nullptr;
++        if (!find("igtree.edge_token", n_nodes_, p)) { err = "missing igtree.edge_token"; return false; }
++        edge_token_ = static_cast<const int32_t *>(p);
++        if (!find("igtree.default_token", n_nodes_, p)) { err = "missing igtree.default_token"; return false; }
++        default_token_ = static_cast<const int32_t *>(p);
++        if (!find("igtree.child_offset", n_nodes_ + 1, p)) { err = "missing igtree.child_offset"; return false; }
++        child_offset_ = static_cast<const uint32_t *>(p);
++        if (has_counts_) {
++            if (!find("igtree.default_count", n_nodes_, p)) { err = "missing igtree.default_count"; return false; }
++            default_count_ = static_cast<const uint32_t *>(p);
++            if (!find("igtree.total_count", n_nodes_, p)) { err = "missing igtree.total_count"; return false; }
++            total_count_ = static_cast<const uint32_t *>(p);
++        }
++        if (child_offset_[0] != 1 || child_offset_[n_nodes_] != n_nodes_) {
++            err = "inconsistent child offsets";
++            return false;
++        }
++        return true;
++    }
++};
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index a7bd221..65b8a5b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -5,6 +5,7 @@
+ #include "ggml-cpp.h"
+ #include "llama.h"
+ #include "log.h"
++#include "igtree.h"
+ #include "ngram-cache.h"
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
+@@ -80,7 +81,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+     {"ngram-mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+-    {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
++    {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
++    {"igtree",        COMMON_SPECULATIVE_TYPE_IGTREE}
+ };
+ 
+ static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
+@@ -2478,6 +2480,111 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++// IGTree lookup: a static decision tree over the last few tokens, trained
++// offline and stored as GGUF. Each node holds the most frequent next token
++// and how often it was seen, which gives a confidence for free: drafting stops
++// at the first prediction below p_min or with fewer than min_count examples.
++struct common_speculative_impl_igtree : public common_speculative_impl {
++    common_params_speculative_igtree params;
++
++    // read-only, shared across all sequences
++    common_igtree tree;
++
++    bool gated = false;
++
++    common_speculative_impl_igtree(
++            const common_params_speculative & params,
++            uint32_t n_seq)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_IGTREE, n_seq, params.igtree.n_max)
++        , params(params.igtree)
++    {
++        SPC_TRC("%s", "adding speculative implementation 'igtree'\n");
++
++        std::string err;
++        if (!tree.load(this->params.model, err)) {
++            SPC_ERR("failed to load IGTree '%s': %s\n", this->params.model.c_str(), err.c_str());
++            GGML_ABORT("Couldn't read IGTree file");
++        }
++
++        // token IDs are baked into the tree: it only works with the vocabulary it was built for
++        if (params.draft.ctx_tgt != nullptr) {
++            const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt));
++            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++            uint64_t h = common_igtree::vocab_hash_init();
++            for (int32_t i = 0; i < std::min(n_vocab, (int32_t) tree.vocab_size()); i++) {
++                h = common_igtree::vocab_hash_add(h, llama_vocab_get_text(vocab, i));
++            }
++            if (n_vocab != (int32_t) tree.vocab_size() || h != tree.vocab_hash()) {
++                SPC_ERR("IGTree '%s' was built for another vocabulary (%u tokens) than the target model's (%d tokens)\n",
++                        this->params.model.c_str(), tree.vocab_size(), n_vocab);
++                GGML_ABORT("IGTree vocabulary mismatch");
++            }
++        }
++
++        gated = tree.has_counts() && (this->params.p_min > 0.0f || this->params.min_count > 0);
++        if (!tree.has_counts() && (this->params.p_min > 0.0f || this->params.min_count > 0)) {
++            SPC_WRN("IGTree '%s' has no counts - p_min and min_count are ignored\n", this->params.model.c_str());
++        }
++
++        SPC_INF("igtree: '%s', %zu nodes, window %u, n_max=%d, p_min=%.2f, min_count=%d%s\n",
++                tree.name().c_str(), (size_t) tree.node_count(), tree.window_size(),
++                this->params.n_max, this->params.p_min, this->params.min_count, gated ? "" : " (ungated)");
++    }
++
++    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
++        // noop
++    }
++
++    void draft_one(common_speculative_draft_params & dparams) {
++        auto & result = *dparams.result;
++        const auto & prompt = *dparams.prompt;
++
++        // the last tokens of the context, oldest first, padded at the start
++        const size_t n = tree.window_size();
++        std::vector<llama_token> window(n, tree.pad_token());
++        window[n - 1] = dparams.id_last;
++        for (size_t i = 0; i + 1 < n && i < prompt.size(); ++i) {
++            window[n - 2 - i] = prompt[prompt.size() - 1 - i];
++        }
++
++        result.clear();
++        for (int i = 0; i < params.n_max; ++i) {
++            const auto p = tree.predict(window.data());
++            if (p.token < 0) {
++                break;
++            }
++            if (gated && (p.prob() < params.p_min || (int64_t) p.count < params.min_count)) {
++                break;
++            }
++            result.push_back(p.token);
++
++            std::rotate(window.begin(), window.begin() + 1, window.end());
++            window[n - 1] = p.token;
++        }
++    }
++
++    bool process(const common_batch & /*batch*/) override {
++        return true;
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        assert(dparams.size() == n_seq);
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++
++            draft_one(dp);
++        }
++    }
++
++    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
++        // noop
++    }
++};
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
+@@ -2546,6 +2653,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram-mod";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram-cache";
++        case COMMON_SPECULATIVE_TYPE_IGTREE:        return "igtree";
+         default:                                    return "unknown";
+     }
+ }
+@@ -2649,6 +2757,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                 n_max = std::max(n_max, (int32_t) 8);
+                 break;
++            case COMMON_SPECULATIVE_TYPE_IGTREE:
++                n_max = std::max(n_max, std::max(0, spec->igtree.n_max));
++                break;
+             case COMMON_SPECULATIVE_TYPE_NONE:
+             case COMMON_SPECULATIVE_TYPE_COUNT:
+                 break;
+@@ -2926,7 +3037,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         };
+ 
+         // when adding a new type - update here the logic above
+-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
+ 
+         // this list here defines the priority of the speculators
+         // the one with highest priority are listed first
+@@ -2935,6 +3046,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_IGTREE, !params.igtree.model.empty());
+ 
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, params.draft.ctx_dft != nullptr);
+@@ -3009,6 +3121,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 impls.push_back(create_state_ngram_cache(config, n_seq));
+                 break;
+             }
++            case COMMON_SPECULATIVE_TYPE_IGTREE: {
++                impls.push_back(std::make_unique<common_speculative_impl_igtree>(config.params, n_seq));
++                break;
++            }
+             default:
+                 break;
+         }
+diff --git a/docs/speculative.md b/docs/speculative.md
+index 9072eed..c8b7946 100644
+--- a/docs/speculative.md
++++ b/docs/speculative.md
+@@ -124,6 +124,20 @@ See:
+ 
+ - #5479, #6828, #6848
+ 
++### IGTree (`igtree`)
++
++An IGTree is a decision tree over the last few tokens of the context, trained offline on a text collection and stored as a GGUF file.
++Each node holds the most frequent next token and how often it was seen. A draft is built by looking up one token at a time;
++it stops at the first prediction whose probability is below `--spec-igtree-p-min` or that is supported by fewer than
++`--spec-igtree-min-count` training examples. The file is memory-mapped and shared by all slots; no draft model is run.
++
++The tree stores token IDs, so it only works with the vocabulary it was built for. This is checked at start-up.
++It pays off on text that resembles the training text of the tree (for example a tree built from legal text, used for legal text).
++
++```bash
++llama-server -m model.gguf --spec-igtree-model tree.gguf
++```
++
+ ### n-gram Map (`ngram-simple`, `ngram-map-*`)
+ 
+ These implementations search the token history for patterns and use matching sequences as draft candidates.
+@@ -225,7 +239,7 @@ Use exactly one of these options:
+ ### General Speculative Parameters
+ 
+ ```
+---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
++--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|igtree]
+                                         comma-separated list of types of speculative decoding to use
+                                         (default: none)
+                                         (env: LLAMA_ARG_SPEC_TYPE)
+@@ -372,6 +386,7 @@ Specifies a comma-separated list of speculative decoding types to use.
+ | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
+ | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
+ | `ngram-cache` | Use n-gram cache lookup |
++| `igtree` | Look up drafts in a static IGTree file |
+ | `ngram-simple` | Use simple n-gram pattern matching |
+ | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
+ | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 36e48a0..d315340 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -277,6 +277,9 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+ set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+ 
++# IGTree reader used by the igtree speculative type
++llama_build_and_test(test-igtree.cpp)
++
+ # Test context state handling across all architectures, using the generated dummy models
+ llama_test(
+     test-llama-context
+diff --git a/tests/test-igtree.cpp b/tests/test-igtree.cpp
+new file mode 100644
+index 0000000..76aa505
+--- /dev/null
++++ b/tests/test-igtree.cpp
+@@ -0,0 +1,134 @@
++// Tests the IGTree reader (common/igtree.h) on a four-node tree written with the gguf API.
++
++#include "igtree.h"
++
++#include "ggml.h"
++#include "gguf.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++static void add_i32(struct ggml_context * ctx, struct gguf_context * gctx, const char * name, const std::vector<int32_t> & values) {
++    struct ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) values.size());
++    ggml_set_name(t, name);
++    memcpy(t->data, values.data(), values.size() * sizeof(int32_t));
++    gguf_add_tensor(gctx, t);
++}
++
++// window of 2 tokens; the tree looks at the last token first, then at the one before it
++//
++//   root            -> 10  (6 of 10)
++//     last = 5      -> 11  (3 of 4)
++//       before = 7  -> 12  (1 of 1)
++//     last = 6      -> 13  (2 of 2)
++static std::string write_tree(bool with_counts) {
++    struct ggml_init_params ip = { 1024 * 1024, nullptr, false };
++    struct ggml_context * ctx  = ggml_init(ip);
++    struct gguf_context * gctx = gguf_init_empty();
++
++    const int32_t order[2] = { 1, 0 };
++
++    gguf_set_val_str (gctx, "general.architecture", "olifant-igtree");
++    gguf_set_val_str (gctx, "general.name",         "test");
++    gguf_set_val_u32 (gctx, "igtree.window_size",   2);
++    gguf_set_arr_data(gctx, "igtree.feature_order", GGUF_TYPE_INT32, order, 2);
++    gguf_set_val_i32 (gctx, "igtree.pad_token_id",  99);
++    gguf_set_val_bool(gctx, "igtree.has_counts",    with_counts);
++    gguf_set_val_u64 (gctx, "igtree.node_count",    4);
++    gguf_set_val_u32 (gctx, "igtree.vocab_size",    100);
++    gguf_set_val_u64 (gctx, "igtree.vocab_hash",    42);
++
++    add_i32(ctx, gctx, "igtree.edge_token",    { -1, 5, 6, 7 });
++    add_i32(ctx, gctx, "igtree.default_token", { 10, 11, 13, 12 });
++    add_i32(ctx, gctx, "igtree.child_offset",  { 1, 3, 4, 4, 4 });
++    if (with_counts) {
++        add_i32(ctx, gctx, "igtree.default_count", { 6, 3, 2, 1 });
++        add_i32(ctx, gctx, "igtree.total_count",   { 10, 4, 2, 1 });
++    }
++
++    const char * tmp = getenv("TMPDIR");
++    const std::string path = std::string(tmp ? tmp : "/tmp") + (with_counts ? "/test-igtree-counts.gguf" : "/test-igtree.gguf");
++    const bool ok = gguf_write_to_file(gctx, path.c_str(), false);
++    assert(ok);
++
++    gguf_free(gctx);
++    ggml_free(ctx);
++    return path;
++}
++
++int main() {
++    std::string err;
++
++    {
++        common_igtree tree;
++        assert(!tree.load("/nonexistent/igtree.gguf", err));
++        assert(!err.empty());
++    }
++
++    {
++        const std::string path = write_tree(true);
++        common_igtree tree;
++        if (!tree.load(path, err)) {
++            fprintf(stderr, "load failed: %s\n", err.c_str());
++            return 1;
++        }
++        assert(tree.window_size() == 2);
++        assert(tree.node_count() == 4);
++        assert(tree.pad_token() == 99);
++        assert(tree.vocab_size() == 100);
++        assert(tree.vocab_hash() == 42);
++        assert(tree.has_counts());
++
++        const int32_t both[2]   = { 7, 5 };   // both tokens match
++        const int32_t last[2]   = { 9, 5 };   // only the last token matches
++        const int32_t leaf[2]   = { 7, 6 };   // the node for 6 has no children
++        const int32_t none[2]   = { 5, 9 };   // nothing matches: the root's default
++
++        auto p = tree.predict(both);
++        assert(p.token == 12 && p.depth == 2 && p.count == 1 && p.total == 1);
++        p = tree.predict(last);
++        assert(p.token == 11 && p.depth == 1 && p.count == 3 && p.total == 4);
++        assert(p.prob() == 0.75);
++        p = tree.predict(leaf);
++        assert(p.token == 13 && p.depth == 1 && p.count == 2 && p.total == 2);
++        p = tree.predict(none);
++        assert(p.token == 10 && p.depth == 0 && p.count == 6 && p.total == 10);
++
++        remove(path.c_str());
++    }
++
++    {
++        const std::string path = write_tree(false);
++        common_igtree tree;
++        assert(tree.load(path, err));
++        assert(!tree.has_counts());
++
++        const int32_t both[2] = { 7, 5 };
++        const auto p = tree.predict(both);
++        assert(p.token == 12 && p.depth == 2 && p.count == 0 && p.total == 0 && p.prob() == 0.0);
++
++        remove(path.c_str());
++    }
++
++    {
++        // the vocabulary hash depends on the order and on the token boundaries
++        uint64_t a = common_igtree::vocab_hash_init();
++        a = common_igtree::vocab_hash_add(a, "ab");
++        a = common_igtree::vocab_hash_add(a, "c");
++        uint64_t b = common_igtree::vocab_hash_init();
++        b = common_igtree::vocab_hash_add(b, "a");
++        b = common_igtree::vocab_hash_add(b, "bc");
++        uint64_t c = common_igtree::vocab_hash_init();
++        c = common_igtree::vocab_hash_add(c, "c");
++        c = common_igtree::vocab_hash_add(c, "ab");
++        assert(a != b && a != c && b != c);
++    }
++
++    printf("test-igtree: OK\n");
++    return 0;
++}

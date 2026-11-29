@@ -83,3 +83,6 @@ tests/integration/
 # local working state
 /.claude/
 models/
+
+# native test binary
+native/igtree_predict
