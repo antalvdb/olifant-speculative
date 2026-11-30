@@ -71,7 +71,8 @@ def parse_timbl_line(line: str, window: int, with_counts: bool):
         count = total = 0.0
         for tok, wgt in PAIR_RE.findall(body):
             total += float(wgt)
-            if tok == pred:
+            # inside the distribution TiMBL does double a backslash
+            if tok == pred or tok.replace("\\\\", "\\") == pred:
                 count = float(wgt)
         return pred, int(round(count)), int(round(total)), depth
     pred = rest.rsplit(" ", 1)[0] if depth >= 0 else rest

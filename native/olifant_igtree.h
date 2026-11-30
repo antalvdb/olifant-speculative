@@ -42,7 +42,9 @@ class olifant_igtree {
     olifant_igtree & operator=(const olifant_igtree &) = delete;
     ~olifant_igtree() { unload(); }
 
-    bool load(const std::string & path, std::string & err) {
+    // With `preload`, the whole file is read once at load time. Without it,
+    // the first lookups of a large tree on a cold disk each wait for a page.
+    bool load(const std::string & path, std::string & err, bool preload = true) {
         unload();
 #ifdef _WIN32
         std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -64,6 +66,15 @@ class olifant_igtree {
         map_ = static_cast<const uint8_t *>(p);
 #endif
         if (!parse(err)) { unload(); return false; }
+#ifndef _WIN32
+        if (preload) {
+            ::posix_madvise(const_cast<uint8_t *>(map_), size_, POSIX_MADV_WILLNEED);
+            volatile uint8_t sink = 0;
+            for (size_t i = 0; i < size_; i += 4096) { sink = sink ^ map_[i]; }
+        }
+#else
+        (void) preload;
+#endif
         return true;
     }
 

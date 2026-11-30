@@ -98,10 +98,10 @@ index 6043ab3..66aa8b5 100644
      }
 diff --git a/common/igtree.h b/common/igtree.h
 new file mode 100644
-index 0000000..0ef9424
+index 0000000..a12842a
 --- /dev/null
 +++ b/common/igtree.h
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,299 @@
 +// Reader for an Olifant IGTree stored as GGUF (written by ibase_to_gguf.py of the Olifant project).
 +//
 +// Header-only, no dependencies beyond the C++17 standard library. The file is
@@ -146,7 +146,9 @@ index 0000000..0ef9424
 +    common_igtree & operator=(const common_igtree &) = delete;
 +    ~common_igtree() { unload(); }
 +
-+    bool load(const std::string & path, std::string & err) {
++    // With `preload`, the whole file is read once at load time. Without it,
++    // the first lookups of a large tree on a cold disk each wait for a page.
++    bool load(const std::string & path, std::string & err, bool preload = true) {
 +        unload();
 +#ifdef _WIN32
 +        std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -168,6 +170,15 @@ index 0000000..0ef9424
 +        map_ = static_cast<const uint8_t *>(p);
 +#endif
 +        if (!parse(err)) { unload(); return false; }
++#ifndef _WIN32
++        if (preload) {
++            ::posix_madvise(const_cast<uint8_t *>(map_), size_, POSIX_MADV_WILLNEED);
++            volatile uint8_t sink = 0;
++            for (size_t i = 0; i < size_; i += 4096) { sink = sink ^ map_[i]; }
++        }
++#else
++        (void) preload;
++#endif
 +        return true;
 +    }
 +
