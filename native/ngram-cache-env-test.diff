@@ -1,0 +1,59 @@
+--- llama.cpp-v1/common/ngram-cache.h	2026-11-14 12:37:26.112744096 +0000
++++ llama.cpp-ngram/common/ngram-cache.h	2026-12-01 11:27:48.132245016 +0000
+@@ -8,7 +8,12 @@
+ 
+ #define LLAMA_NGRAM_MIN    1
+ #define LLAMA_NGRAM_MAX    4
+-#define LLAMA_NGRAM_STATIC 2
++#include <cstdlib>
++static inline int common_ngram_env(const char * name, int def) {
++    const char * v = std::getenv(name);
++    return v ? std::atoi(v) : def;
++}
++#define LLAMA_NGRAM_STATIC common_ngram_env("NGRAM_STATIC", 2)
+ 
+ // Data structures to map n-grams to empirical token probabilities:
+ 
+--- llama.cpp-v1/common/ngram-cache.cpp	2026-11-14 12:37:26.112744096 +0000
++++ llama.cpp-ngram/common/ngram-cache.cpp	2026-12-01 11:27:48.132245016 +0000
+@@ -85,10 +85,13 @@
+         sum_count_static += count_static;
+     }
+ 
+-    if (sum_count_static < draft_min_sample_size_lax[LLAMA_NGRAM_STATIC-1]) {
++    if (sum_count_static < common_ngram_env("NGRAM_STATIC_MIN_SAMPLE", draft_min_sample_size_lax[LLAMA_NGRAM_STATIC-1])) {
+         return LLAMA_TOKEN_NULL;
+     }
+-    if (100*max_count_static < draft_min_percent_lax[LLAMA_NGRAM_STATIC-1]*sum_count_static) {
++    if (max_count_static < common_ngram_env("NGRAM_STATIC_MIN_COUNT", 0)) {
++        return LLAMA_TOKEN_NULL;
++    }
++    if (100*max_count_static < common_ngram_env("NGRAM_STATIC_MIN_PCT", draft_min_percent_lax[LLAMA_NGRAM_STATIC-1])*sum_count_static) {
+         return LLAMA_TOKEN_NULL;
+     }
+     return max_token;
+@@ -176,10 +179,11 @@
+             }
+             ngrams_cd.push_back(ngram_cd);
+         }
+-        if (drafted_token == LLAMA_TOKEN_NULL) {
++        static const bool use_context = common_ngram_env("NGRAM_NO_CONTEXT", 0) == 0;
++        if (use_context && drafted_token == LLAMA_TOKEN_NULL) {
+             drafted_token = try_draft(nc_context, ngrams_cd, part_static, draft_min_sample_size_lax, draft_min_percent_lax);
+         }
+-        if (drafted_token == LLAMA_TOKEN_NULL) {
++        if (use_context && drafted_token == LLAMA_TOKEN_NULL) {
+             drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, draft_min_sample_size_strict, draft_min_percent_strict);
+         }
+         if (drafted_token == LLAMA_TOKEN_NULL) {
+--- llama.cpp-v1/common/speculative.cpp	2026-11-14 12:37:26.115744050 +0000
++++ llama.cpp-ngram/common/speculative.cpp	2026-12-01 11:27:48.135244961 +0000
+@@ -2504,7 +2504,7 @@
+ static std::unique_ptr<common_speculative_impl_ngram_cache> create_state_ngram_cache(
+         const common_speculative_config & config,
+         uint32_t n_seq) {
+-    uint16_t n_draft = 8; // TODO get from config?
++    uint16_t n_draft = (uint16_t) common_ngram_env("NGRAM_N_DRAFT", 8);
+ 
+     return std::make_unique<common_speculative_impl_ngram_cache>(config.params, n_seq, n_draft);
+ }

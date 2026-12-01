@@ -7,6 +7,10 @@ A configuration is `plain` or `igtree[:nN][:pX][:cN]`, for example
 `igtree:n5:p0.8:c3` (at most 5 draft tokens, probability at least 0.8, at
 least 3 training examples). Parts left out take the server's defaults.
 
+Any other drafter can be compared with `--variant NAME SERVER ARGS`: the
+configuration NAME then starts SERVER with the extra arguments ARGS. Leading
+`KEY=VALUE` words in ARGS are set in the server's environment.
+
 Usage:
     python benchmarks/run_llamaserver_igtree.py \
         --server ../llama.cpp/build/bin/llama-server --model mistral-7b-v0.1.Q4_K_M.gguf \
@@ -19,6 +23,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
+import shlex
 import socket
 import statistics as st
 import subprocess
@@ -37,7 +43,16 @@ def start_server(args, config: str, log) -> tuple[subprocess.Popen, str]:
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0))
         port = sk.getsockname()[1]
-    cmd = [args.server, "-m", args.model, "--host", "127.0.0.1", "--port", str(port), "-np", "1",
+    variants = {v[0]: v for v in args.variant}
+    server, extra, env = args.server, [], None
+    if config in variants:
+        server = variants[config][1]
+        extra = shlex.split(variants[config][2])
+        env = dict(os.environ)
+        while extra and "=" in extra[0] and not extra[0].startswith("-"):
+            key, value = extra.pop(0).split("=", 1)
+            env[key] = value
+    cmd = [server, "-m", args.model, "--host", "127.0.0.1", "--port", str(port), "-np", "1",
            "-c", str(args.ctx), "-ngl", str(args.gpu_layers), "--no-cache-prompt"]
     if args.threads:
         cmd += ["-t", str(args.threads), "-tb", str(args.threads)]
@@ -47,11 +62,13 @@ def start_server(args, config: str, log) -> tuple[subprocess.Popen, str]:
         for part in parts[1:]:
             flag = {"n": "--spec-igtree-n-max", "p": "--spec-igtree-p-min", "c": "--spec-igtree-min-count"}[part[0]]
             cmd += [flag, part[1:]]
+    elif config in variants:
+        cmd += extra
     elif parts[0] != "plain":
         raise ValueError(f"unknown configuration {config!r}")
     log.write(f"\n=== {config}: {' '.join(cmd)}\n")
     log.flush()
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
     base = f"http://127.0.0.1:{port}"
     for _ in range(600):
         if proc.poll() is not None:
@@ -77,6 +94,8 @@ def main() -> None:
     ap.add_argument("--n-prompts", type=int, default=100)
     ap.add_argument("--max-tokens", type=int, default=100)
     ap.add_argument("--configs", nargs="+", default=["plain", "igtree"])
+    ap.add_argument("--variant", nargs=3, action="append", default=[], metavar=("NAME", "SERVER", "ARGS"),
+                    help="another drafter to compare: configuration NAME runs SERVER with ARGS")
     ap.add_argument("--gpu-layers", type=int, default=0)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--ctx", type=int, default=2048)

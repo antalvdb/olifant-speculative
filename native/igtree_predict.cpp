@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Antal van den Bosch
+//
 // Test program for olifant_igtree.h.
 //
 //   igtree_predict model.gguf < windows.txt > predictions.txt

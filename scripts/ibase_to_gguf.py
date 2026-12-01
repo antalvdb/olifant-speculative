@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Antal van den Bosch
 """Convert a TiMBL IGTree instance base (.ibase) into a GGUF file.
 
 The GGUF file holds the tree as flat arrays indexed by token ID, so that it can

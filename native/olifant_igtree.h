@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Antal van den Bosch
+//
 // Reader for an Olifant IGTree stored as GGUF (see scripts/ibase_to_gguf.py).
 //
 // Header-only, no dependencies beyond the C++17 standard library. The file is

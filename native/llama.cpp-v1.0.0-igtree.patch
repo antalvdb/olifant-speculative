@@ -98,10 +98,13 @@ index 6043ab3..66aa8b5 100644
      }
 diff --git a/common/igtree.h b/common/igtree.h
 new file mode 100644
-index 0000000..a12842a
+index 0000000..7537144
 --- /dev/null
 +++ b/common/igtree.h
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Antal van den Bosch
++//
 +// Reader for an Olifant IGTree stored as GGUF (written by ibase_to_gguf.py of the Olifant project).
 +//
 +// Header-only, no dependencies beyond the C++17 standard library. The file is
