@@ -74,6 +74,10 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target llama-server -j
 ```
 
+For the development version of llama.cpp, use
+`llama.cpp-master-75bfc7d-igtree.patch` instead: the same change on top of
+upstream commit 75bfc7d (1 December 2026).
+
 Run the server with a tree as drafter:
 
 ```bash
@@ -135,6 +139,10 @@ as in the patch, for use outside llama.cpp. Each converted model here was
 compared with TiMBL on 1.2 million contexts, a sixth of them with random
 tokens, and gave the same predicted token and the same match depth on all of
 them.
+
+The reader checks a file when it loads it and refuses one that is damaged:
+child offsets out of order or out of range, children not sorted by token, or
+a predicted token outside the vocabulary.
 
 ## File format
 
