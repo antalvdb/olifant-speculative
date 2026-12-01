@@ -225,7 +225,7 @@ class olifant_igtree {
                     for (uint64_t j = 0; j < n && c.ok; j++) order_.push_back(uint32_t(c.get<int32_t>()));
                 } else {
                     const size_t sz = scalar_size(et);
-                    if (!sz || uint64_t(c.end - c.p) < n * sz) { c.ok = false; break; }
+                    if (!sz || n > uint64_t(c.end - c.p) / sz) { c.ok = false; break; }
                     c.p += n * sz;
                 }
             } else {
@@ -252,6 +252,8 @@ class olifant_igtree {
         for (uint32_t o : order_) {
             if (o >= window_) { err = "invalid feature order"; return false; }
         }
+        if (n_nodes_ >= UINT32_MAX) { err = "too many nodes"; return false; }   // node indices are 32 bits
+        if (vocab_size_ == 0 || vocab_size_ > uint32_t(INT32_MAX)) { err = "invalid vocabulary size"; return false; }
 
         struct tensor_info { std::string name; uint64_t n; uint64_t offset; };
         std::vector<tensor_info> infos;
@@ -260,7 +262,11 @@ class olifant_igtree {
             t.name = c.str();
             const uint32_t n_dims = c.get<uint32_t>();
             t.n = 1;
-            for (uint32_t d = 0; d < n_dims && c.ok; d++) t.n *= c.get<uint64_t>();
+            for (uint32_t d = 0; d < n_dims && c.ok; d++) {
+                const uint64_t dim = c.get<uint64_t>();
+                if (dim != 0 && t.n > UINT64_MAX / dim) { err = "tensor " + t.name + " is too large"; return false; }
+                t.n *= dim;
+            }
             const uint32_t type = c.get<uint32_t>();
             t.offset = c.get<uint64_t>();
             if (type != 26) { err = "tensor " + t.name + " is not int32"; return false; }
@@ -269,11 +275,13 @@ class olifant_igtree {
         if (!c.ok) { err = "truncated GGUF tensor table"; return false; }
         const size_t header = size_t(c.p - map_);
         const size_t data = header + (alignment - header % alignment) % alignment;
+        if (data > size_) { err = "truncated GGUF file"; return false; }
+        const uint64_t n_data = size_ - data;
 
         auto find = [&](const char * name, uint64_t n, const void *& out) {
             for (const auto & t : infos) {
                 if (t.name == name) {
-                    if (t.n != n || data + t.offset + n * 4 > size_) return false;
+                    if (t.n != n || t.offset > n_data || n > (n_data - t.offset) / 4) return false;
                     out = map_ + data + t.offset;
                     return true;
                 }
@@ -293,9 +301,35 @@ class olifant_igtree {
             if (!find("igtree.total_count", n_nodes_, p)) { err = "missing igtree.total_count"; return false; }
             total_count_ = static_cast<const uint32_t *>(p);
         }
+        return validate(err);
+    }
+
+    // The arrays come from a file: check everything predict() relies on, so
+    // that a damaged file is refused here and cannot make a lookup read
+    // outside the arrays or return a token the model does not have.
+    // One pass over three of the arrays, at load time.
+    bool validate(std::string & err) const {
         if (child_offset_[0] != 1 || child_offset_[n_nodes_] != n_nodes_) {
             err = "inconsistent child offsets";
             return false;
+        }
+        for (uint64_t i = 0; i < n_nodes_; i++) {
+            const uint32_t lo = child_offset_[i];
+            const uint32_t hi = child_offset_[i + 1];
+            if (lo > hi || lo <= i || hi > n_nodes_) { // children follow their parent (breadth-first order)
+                err = "inconsistent child offsets";
+                return false;
+            }
+            for (uint32_t j = lo + 1; j < hi; j++) {   // binary search needs sorted, distinct edges
+                if (edge_token_[j - 1] >= edge_token_[j]) {
+                    err = "children of a node are not sorted by token";
+                    return false;
+                }
+            }
+            if (default_token_[i] >= int32_t(vocab_size_)) {
+                err = "predicted token outside the vocabulary";
+                return false;
+            }
         }
         return true;
     }
