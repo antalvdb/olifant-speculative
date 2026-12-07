@@ -75,8 +75,8 @@ cmake --build build --target llama-server -j
 ```
 
 For the development version of llama.cpp, use
-`llama.cpp-master-75bfc7d-igtree.patch` instead: the same change on top of
-upstream commit 75bfc7d (1 December 2026).
+`llama.cpp-master-309dc34-igtree.patch` instead: the same change on top of
+upstream commit 309dc34 (7 December 2026).
 
 Run the server with a tree as drafter:
 

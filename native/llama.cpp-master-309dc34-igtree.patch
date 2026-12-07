@@ -61,7 +61,7 @@ index 7b9db42..adb8762 100644
          {"--spec-ngram-mod-n-min"}, "N",
          string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
 diff --git a/common/common.h b/common/common.h
-index aa45494..5d537de 100644
+index 7e2741c..06fccae 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -187,6 +187,7 @@ enum common_speculative_type {
@@ -669,7 +669,7 @@ index 3cd7704..130546d 100644
  | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
  | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d..c335293 100644
+index 9066008..75ce18b 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -283,6 +283,9 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
